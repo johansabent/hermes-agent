@@ -50,3 +50,13 @@ def test_xai_pin_survives_when_top_model_only_in_extras():
         models = provider_model_ids("xai-oauth")
 
     assert models[0] == top
+
+
+def test_xai_oauth_catalog_keeps_latest_and_composer_aliases():
+    """grok-latest stays callable via OAuth even when listings omit it."""
+    mdev = ["grok-4", "grok-3"]
+    with patch("agent.models_dev.list_agentic_models", return_value=mdev):
+        models = provider_model_ids("xai-oauth")
+
+    assert "grok-latest" in models
+    assert "grok-composer-2.5-fast" in models

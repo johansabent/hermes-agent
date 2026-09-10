@@ -102,8 +102,9 @@ _XAI_STATIC_FALLBACK: list[str] = [
 ]
 
 # Callable via xAI OAuth but omitted from models.dev and /v1/models listings. grok-4.6 / grok-4.5
-# stay here until the models.dev disk cache refreshes.
-_XAI_CURATED_EXTRAS: list[str] = ["grok-4.6", "grok-4.5", "grok-composer-2.5-fast"]
+# stay here until the models.dev disk cache refreshes. grok-latest is the OAuth alias omitted
+# from models.dev / /v1/models.
+_XAI_CURATED_EXTRAS: list[str] = ["grok-4.6", "grok-4.5", "grok-composer-2.5-fast", "grok-latest"]
 
 _XAI_TOP_MODEL = "grok-4.6"
 
