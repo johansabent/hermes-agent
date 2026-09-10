@@ -88,6 +88,19 @@ class TestFirecrawlClientConfig:
 
     # ── Singleton caching ────────────────────────────────────────────
 
+    def test_cloud_key_ignores_stale_self_hosted_url(self):
+        """A cloud key must not be routed to an optional self-hosted endpoint."""
+        with patch.dict(os.environ, {
+            "FIRECRAWL_API_KEY": "fc-cloud-test",
+            "FIRECRAWL_API_URL": "http://127.0.0.1:3002",
+        }):
+            with patch("plugins.web.firecrawl.provider.Firecrawl") as mock_fc:
+                from plugins.web.firecrawl.provider import _get_firecrawl_client
+
+                result = _get_firecrawl_client()
+
+                mock_fc.assert_called_once_with(api_key="fc-cloud-test")
+                assert result is mock_fc.return_value
 
     def test_constructor_failure_allows_retry(self):
         """If Firecrawl() raises, next call should retry (not return None)."""

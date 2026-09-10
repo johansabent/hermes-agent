@@ -80,7 +80,15 @@ def _get_direct_firecrawl_config() -> Optional[tuple]:
     api_key = _env("FIRECRAWL_API_KEY")
     api_url = _env("FIRECRAWL_API_URL").rstrip("/")
     if api_key or api_url:
-        return "sdk", {k: v for k, v in (("api_key", api_key), ("api_url", api_url)) if v}, ("direct", api_url or None, api_key or None)
+        # FIRECRAWL_API_KEY is the cloud credential. Treat FIRECRAWL_API_URL as
+        # the mutually-exclusive self-hosted path so a stale optional local URL
+        # cannot redirect a cloud key away from api.firecrawl.dev.
+        if api_key:
+            kwargs = {"api_key": api_key}
+            api_url = ""
+        else:
+            kwargs = {"api_url": api_url}
+        return "sdk", kwargs, ("direct", api_url or None, api_key or None)
     if _is_explicit_firecrawl_selection():
         return "keyless", {"api_url": _FIRECRAWL_CLOUD_API_URL}, ("direct-keyless", _FIRECRAWL_CLOUD_API_URL, None)
     return None
@@ -219,6 +227,17 @@ def _get_firecrawl_client(capability: Optional[str] = None) -> Any:
     wt._firecrawl_client = _KeylessFirecrawlClient(api_url=kwargs["api_url"]) if client_mode == "keyless" else Firecrawl(**kwargs)
     wt._firecrawl_client_config = client_config
     return wt._firecrawl_client
+
+
+def _reset_client_for_tests() -> None:
+    """Drop the cached Firecrawl client so tests can re-instantiate cleanly.
+
+    Clears the canonical slots on :mod:`tools.web_tools` (where
+    :func:`_get_firecrawl_client` reads/writes them).
+    """
+    wt = _wt()
+    wt._firecrawl_client = None
+    wt._firecrawl_client_config = None
 
 
 # --- Response shape normalization (SDK / direct / gateway differ) --------------
