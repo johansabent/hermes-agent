@@ -65,6 +65,81 @@ def _json_tokens(value: Any) -> int:
     return _chars_to_tokens(json.dumps(value, ensure_ascii=False)) if value else 0
 
 
+_TOP_TOOL_RESULT_LIMIT = 5
+_TOP_TOOL_RESULT_MIN_CHARS = 20_000
+_TOOL_RESULT_LABEL_LIMIT = 120
+
+
+def _content_to_string(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    try:
+        return json.dumps(content, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        return str(content)
+
+
+def _message_tool_name(message: dict) -> str:
+    for key in ("tool_name", "name"):
+        value = message.get(key)
+        if value:
+            return _safe_label_part(value, limit=80)
+    return "tool"
+
+
+def _safe_label_part(value: Any, *, limit: int = _TOOL_RESULT_LABEL_LIMIT) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not text:
+        return "unknown"
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _tool_result_label(message: dict, content_text: str) -> str:
+    tool_name = _message_tool_name(message)
+    if tool_name == "skill_view":
+        try:
+            parsed = json.loads(content_text)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            skill_name = parsed.get("name") or parsed.get("skill")
+            if skill_name:
+                return f"skill_view: {_safe_label_part(skill_name, limit=80)}"
+    return _safe_label_part(tool_name)
+
+
+def _top_tool_results(
+    messages: Sequence[dict],
+    *,
+    limit: int = _TOP_TOOL_RESULT_LIMIT,
+    min_chars: int = _TOP_TOOL_RESULT_MIN_CHARS,
+) -> List[Dict[str, Any]]:
+    results: List[Dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        content_text = _content_to_string(message.get("content"))
+        chars = len(content_text)
+        if chars < min_chars:
+            continue
+        tool_name = _message_tool_name(message)
+        results.append(
+            {
+                "chars": chars,
+                "label": _tool_result_label(message, content_text),
+                "message_index": index,
+                "tokens": _chars_to_tokens(content_text),
+                "tool_name": tool_name,
+            }
+        )
+    results.sort(key=lambda item: (-int(item["tokens"]), -int(item["chars"]), int(item["message_index"])))
+    return results[:limit]
+
+
 def _bytes_to_tokens(size: Optional[int]) -> Optional[int]:
     from agent.model_metadata import CHARS_PER_TOKEN
     return None if size is None else (int(size) + 3) // CHARS_PER_TOKEN
@@ -206,6 +281,7 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
         "context_estimated": source != "provider_usage",
         "estimated_total": estimated_total,
         "model": getattr(agent, "model", "") or "",
+        "top_tool_results": _top_tool_results(messages or []),
     }
 
 

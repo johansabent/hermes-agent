@@ -550,6 +550,18 @@ class GatewayStatusCommandsMixin:
                     label = str(cat.get("label") or cat_id)
                 pct = round(tokens / total * 100) if total else 0
                 out.append(t("gateway.usage.breakdown_line", label=label, count=_fmt(tokens), pct=f"~{pct}"))
+
+            top_tool_results = payload.get("top_tool_results") or []
+            if top_tool_results:
+                out.append("")
+                out.append("⚠️ **Largest retained tool results** _(estimated)_")
+                for item in top_tool_results[:5]:
+                    tokens = int(item.get("tokens") or 0)
+                    chars = int(item.get("chars") or 0)
+                    if tokens <= 0 and chars <= 0:
+                        continue
+                    label = str(item.get("label") or item.get("tool_name") or "tool result")
+                    out.append(f"• {label}: ~{tokens:,} tokens ({chars:,} chars)")
             return out if len(out) > 1 else []
         except Exception:
             return []

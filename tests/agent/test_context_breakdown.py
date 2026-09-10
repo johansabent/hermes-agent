@@ -1,5 +1,6 @@
 """Tests for live session context breakdown."""
 
+import json
 from unittest.mock import MagicMock, patch
 
 from agent.context_breakdown import compute_session_context_breakdown
@@ -133,3 +134,49 @@ def test_breakdown_lines_grid_toggle():
     without = render_context_breakdown_lines(_payload(), grid=False)
     assert any("·" in line for line in with_grid[:5])
     assert not any("·" in line for line in without[:2])
+
+
+
+
+
+
+
+def test_breakdown_reports_largest_retained_tool_results_without_raw_content():
+    agent, parts = _make_agent()
+    skill_body = "SECRETISH_SKILL_BODY_SHOULD_NOT_RENDER" + ("x" * 52_000)
+    skill_result = json.dumps(
+        {
+            "success": True,
+            "name": "hermes-agent",
+            "content": skill_body,
+            "path": "autonomous-ai-agents/hermes-agent/SKILL.md",
+        }
+    )
+    history = [
+        {"role": "user", "content": "load admin skill"},
+        {
+            "role": "tool",
+            "name": "skill_view",
+            "tool_name": "skill_view",
+            "content": skill_result,
+        },
+        {
+            "role": "tool",
+            "name": "terminal",
+            "tool_name": "terminal",
+            "content": "small output",
+        },
+    ]
+
+    with patch("agent.system_prompt.build_system_prompt_parts", return_value=parts):
+        data = compute_session_context_breakdown(agent, history)
+
+    top = data["top_tool_results"]
+    assert top[0]["label"] == "skill_view: hermes-agent"
+    assert top[0]["tool_name"] == "skill_view"
+    assert top[0]["chars"] == len(skill_result)
+    assert top[0]["tokens"] > 13_000
+    assert "SECRETISH" not in json.dumps(top)
+
+
+

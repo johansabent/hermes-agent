@@ -7,6 +7,31 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _stub_external_usage_lookups(monkeypatch):
+    """Keep /usage tests hermetic; focused tests override these stubs."""
+    async def _run_inline(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr("gateway.slash_commands_status.asyncio.to_thread", _run_inline)
+    monkeypatch.setattr(
+        "gateway.slash_commands_status.fetch_account_usage",
+        lambda provider, base_url=None, api_key=None: None,
+    )
+    monkeypatch.setattr(
+        "gateway.slash_commands_status.render_account_usage_lines",
+        lambda snapshot, markdown=False: [],
+    )
+    monkeypatch.setattr(
+        "agent.account_usage.nous_credits_lines",
+        lambda markdown=False: [],
+    )
+    monkeypatch.setattr(
+        "agent.context_breakdown.compute_session_context_breakdown",
+        lambda agent, history: {"categories": []},
+    )
+
+
 def _make_mock_agent(**overrides):
     """Create a mock AIAgent with realistic session counters."""
     agent = MagicMock()
@@ -305,4 +330,50 @@ class TestUsageContextBreakdown:
         assert "60%" in result     # 6000 / 10000
         # Zero-token category is dropped, not rendered.
         assert "Conversation" not in result
+
+    @pytest.mark.asyncio
+    async def test_breakdown_renders_largest_retained_tool_results(self):
+        agent = _make_mock_agent()
+        runner = _make_runner(SK, cached_agent=agent)
+        session_entry = MagicMock()
+        session_entry.session_id = "sess-heavy-tools"
+        runner.session_store.get_or_create_session.return_value = session_entry
+        runner.session_store.load_transcript.return_value = [
+            {"role": "user", "content": "hi"},
+        ]
+        event = MagicMock()
+
+        fake_payload = {
+            "categories": [
+                {"id": "conversation", "label": "Conversation", "tokens": 14000, "color": "x"},
+            ],
+            "top_tool_results": [
+                {
+                    "label": "skill_view: hermes-agent",
+                    "tool_name": "skill_view",
+                    "chars": 52641,
+                    "tokens": 13161,
+                },
+                {
+                    "label": "session_search",
+                    "tool_name": "session_search",
+                    "chars": 31200,
+                    "tokens": 7800,
+                },
+            ],
+            "estimated_total": 14000,
+            "context_max": 200000,
+            "context_percent": 7,
+            "context_used": 30000,
+            "model": "anthropic/claude-sonnet-4.6",
+        }
+
+        with patch("agent.rate_limit_tracker.format_rate_limit_compact", return_value="RPM: 50/60"), \
+             patch("agent.context_breakdown.compute_session_context_breakdown", return_value=fake_payload):
+            result = await runner._handle_usage_command(event)
+
+        assert "Largest retained tool results" in result
+        assert "skill_view: hermes-agent" in result
+        assert "~13,161" in result
+        assert "52,641 chars" in result
 
