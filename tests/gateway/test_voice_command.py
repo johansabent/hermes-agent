@@ -94,6 +94,10 @@ def _make_runner(tmp_path):
     runner._session_db = None
     runner.session_store = MagicMock()
     runner._is_user_authorized = lambda source: True
+    runner._background_tasks = set()
+    runner.config = {}
+    runner._voice_activation_sticky_until = {}
+    runner._voice_activation_cfg_cache = None
     return runner
 
 

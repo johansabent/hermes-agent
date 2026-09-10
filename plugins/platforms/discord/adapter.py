@@ -1280,6 +1280,10 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
         self._voice_mixers: dict[int, Any] = {}  # guild_id -> VoiceMixer
         self._ambient_pcm_cache: Optional[bytes] = None  # decoded ambient bed
         self._voice_fx_cfg: dict[str, Any] = self._load_voice_fx_config()
+        self._voice_stt_lock: Optional[asyncio.Lock] = None
+        self._voice_process_tasks: set = set()
+        self._voice_stt_warmup_done = False
+        self._voice_stt_warmup_lock: Optional[asyncio.Lock] = None
         # Threads the bot participated in (no @mention needed there); persisted across restarts.
         self._threads = ThreadParticipationTracker("discord")
         self._semantic_thread_renames = SemanticThreadRenames()
@@ -3821,6 +3825,63 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
                     logger.warning("Voice mixer failed to start: %s", e)
             return True
 
+    async def warmup_voice_stt(self) -> None:
+        """Best-effort STT model warm-up so the first VC utterance is fast.
+
+        Generates a tiny silent WAV and runs it through the normal
+        transcription path. Failures are logged and ignored.
+        """
+        if getattr(self, "_voice_stt_warmup_done", False):
+            return
+        if getattr(self, "_voice_stt_warmup_lock", None) is None:
+            self._voice_stt_warmup_lock = asyncio.Lock()
+        async with self._voice_stt_warmup_lock:
+            if getattr(self, "_voice_stt_warmup_done", False):
+                return
+            wav_path = None
+            try:
+                import wave
+
+                tmp_f = tempfile.NamedTemporaryFile(
+                    suffix=".wav", prefix="vc_stt_warmup_", delete=False
+                )
+                wav_path = tmp_f.name
+                tmp_f.close()
+                # 0.3s of mono 16kHz silence
+                frames = b"\x00\x00" * int(16000 * 0.3)
+                with wave.open(wav_path, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(frames)
+
+                def _run():
+                    from tools.transcription_tools import transcribe_audio
+
+                    return transcribe_audio(wav_path)
+
+                # Share the STT lock with live utterances so warmup finishes
+                # before (or without racing) the first user clip.
+                stt_lock = getattr(self, "_voice_stt_lock", None)
+                if stt_lock is None:
+                    stt_lock = asyncio.Lock()
+                    self._voice_stt_lock = stt_lock
+                async with stt_lock:
+                    result = await asyncio.to_thread(_run)
+                self._voice_stt_warmup_done = True
+                logger.info(
+                    "Voice STT warmup complete (success=%s)",
+                    bool(result.get("success")) if isinstance(result, dict) else False,
+                )
+            except Exception as e:
+                logger.warning("Voice STT warmup failed: %s", e)
+            finally:
+                if wav_path:
+                    try:
+                        os.unlink(wav_path)
+                    except OSError:
+                        pass
+
     async def leave_voice_channel(self, guild_id: int) -> None:
         """Disconnect from the voice channel in a guild."""
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
@@ -4034,35 +4095,109 @@ class DiscordAdapter(DiscordAuthorizationMixin, DiscordMediaMixin, DiscordThread
                         continue
                     # User speech is activity too; keeps active listeners connected.
                     self._reset_voice_timeout(guild_id)
-                    await self._process_voice_input(guild_id, user_id, pcm_data, captured_for)
+                    # Run STT/agent work as its own task so a /voice leave (which
+                    # cancels this listen loop) cannot abort an in-flight
+                    # transcription mid-await: cancelling the waiter leaves the
+                    # inner task running, and the worker snapshots the callback
+                    # at start time. Still awaited, so a poll batch completes
+                    # serially and keeps the binding it was collected under.
+                    task = asyncio.create_task(
+                        self._process_voice_input(guild_id, user_id, pcm_data, captured_for),
+                        name=f"discord-vc-stt-{guild_id}-{user_id}",
+                    )
+                    pending = getattr(self, "_voice_process_tasks", None)
+                    if not isinstance(pending, set):
+                        pending = set()
+                        self._voice_process_tasks = pending
+                    pending.add(task)
+                    task.add_done_callback(pending.discard)
+                    await task
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.error("Voice listen loop error: %s", e, exc_info=True)
 
     async def _process_voice_input(self, guild_id: int, user_id: int, pcm_data: bytes, captured_for: int | None):
-        """Convert PCM -> WAV -> STT -> callback; dropped if the binding moved off *captured_for* during STT."""
+        """Convert PCM -> WAV -> STT -> callback; dropped if the binding moved off *captured_for* during STT.
+
+        Intentionally resilient to voice leave mid-flight: STT may finish after
+        the receiver stops. We snapshot the callback at start and still deliver
+        the transcript so text reply can land even if the VC socket is gone.
+        """
         from tools.voice_mode_transcript import is_whisper_hallucination
+        # Snapshot before any await — leave_voice_channel clears these.
+        callback = self._voice_input_callback
+        text_ch_snapshot = self._voice_text_channels.get(guild_id)
+
         tmp_f = tempfile.NamedTemporaryFile(suffix=".wav", prefix="vc_listen_", delete=False)
         wav_path = tmp_f.name
         tmp_f.close()
         try:
-            await asyncio.to_thread(VoiceReceiver.pcm_to_wav, pcm_data, wav_path)
-            from tools.transcription_tools import transcribe_audio
-            result = await asyncio.to_thread(transcribe_audio, wav_path)
+            # Serialize STT so warmup + first utterance don't thrash the model load.
+            lock = getattr(self, "_voice_stt_lock", None)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._voice_stt_lock = lock
+            async with lock:
+                await asyncio.to_thread(VoiceReceiver.pcm_to_wav, pcm_data, wav_path)
+                from tools.transcription_tools import transcribe_audio
+                result = await asyncio.to_thread(transcribe_audio, wav_path)
             if not result.get("success"):
+                logger.info(
+                    "Voice STT unsuccessful guild=%s user=%s err=%s",
+                    guild_id,
+                    user_id,
+                    (result or {}).get("error") if isinstance(result, dict) else result,
+                )
                 return
-            transcript = result.get("transcript", "").strip()
-            if not transcript or is_whisper_hallucination(transcript):
+            transcript = (result.get("transcript") or "").strip()
+            if not transcript:
+                logger.info("Voice STT empty guild=%s user=%s", guild_id, user_id)
+                return
+            if is_whisper_hallucination(transcript):
+                logger.info(
+                    "Voice STT hallucination dropped guild=%s user=%s text=%r",
+                    guild_id,
+                    user_id,
+                    transcript[:120],
+                )
                 return
             logger.info("Voice input from user %d: %s", user_id, transcript[:100])
-            if getattr(self, "_voice_text_channels", {}).get(guild_id) != captured_for:
-                logger.info("Dropping voice input from user %d: binding moved during transcription", user_id)
-                return
-            if self._voice_input_callback:
-                await self._voice_input_callback(
+            current_binding = getattr(self, "_voice_text_channels", {}).get(guild_id)
+            if current_binding != captured_for:
+                # Binding moved mid-STT (upstream guard) — unless leave wiped it
+                # while we still hold the snapshot (leave resilience): re-bind
+                # so the gateway handler can post [Voice] + run the agent.
+                if (
+                    guild_id not in self._voice_text_channels
+                    and text_ch_snapshot is not None
+                    and text_ch_snapshot == captured_for
+                ):
+                    self._voice_text_channels[guild_id] = text_ch_snapshot
+                else:
+                    logger.info("Dropping voice input from user %d: binding moved during transcription", user_id)
+                    return
+            # Prefer live callback; fall back to snapshot if leave cleared it
+            # after we already captured audio for this utterance.
+            cb = self._voice_input_callback or callback
+            if cb:
+                await cb(
                     guild_id=guild_id, user_id=user_id, transcript=transcript,
                 )
+            else:
+                logger.warning(
+                    "Voice input has no callback guild=%s user=%s text=%r",
+                    guild_id,
+                    user_id,
+                    transcript[:120],
+                )
+        except asyncio.CancelledError:
+            logger.warning(
+                "Voice input task cancelled guild=%s user=%s (leave mid-STT?)",
+                guild_id,
+                user_id,
+            )
+            raise
         except Exception as e:
             # Surface ffmpeg's captured stderr from CalledProcessError, else log just says "exit status N".
             _ff_err = getattr(e, "stderr", None)

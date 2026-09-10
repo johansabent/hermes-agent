@@ -188,6 +188,26 @@ class GatewayVoiceMixin:
             adapter._voice_sources[guild_id] = event.source.to_dict()
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "all")
+        # Clear stale sticky window from a previous visit to this guild.
+        self._clear_voice_activation_sticky(guild_id)
+        # Warm STT in the background so the first real utterance is not
+        # blocked on a cold faster-whisper model load (~60s on this host).
+        if hasattr(adapter, "warmup_voice_stt"):
+            try:
+                task = asyncio.create_task(adapter.warmup_voice_stt())
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
+            except Exception as e:
+                logger.debug("Voice STT warmup schedule failed: %s", e)
+        vacfg = self._get_discord_voice_activation_config()
+        if vacfg.enabled:
+            phrases = ", ".join(f"**{p}**" for p in vacfg.phrases[:4]) or "**ok vise**"
+            return (
+                f"Joined voice channel **{voice_channel.name}**.\n"
+                f"Activation on: say {phrases} before a request "
+                f"(sticky {int(vacfg.sticky_seconds)}s for follow-ups). "
+                f"Use /voice leave to disconnect."
+            )
         return t("gateway.voice.channel_joined", name=voice_channel.name)
 
     async def _handle_voice_channel_leave(self, event: MessageEvent) -> str:
@@ -206,6 +226,8 @@ class GatewayVoiceMixin:
                                event.source.chat_id, "off")
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = None
+        if guild_id is not None:
+            self._clear_voice_activation_sticky(int(guild_id))
         return t("gateway.voice.channel_left")
 
     def _voice_ack_guild_for(self, source: SessionSource) -> Optional[int]:
@@ -229,6 +251,9 @@ class GatewayVoiceMixin:
         key = self._voice_key(Platform.DISCORD, chat_id,
                               profile=getattr(adapter, "_owner_profile", None))
         self._apply_voice_mode(adapter, key, chat_id, "off")
+        # leave_voice_channel already dropped text-channel bindings; clear all
+        # sticky activation windows (typically one active guild on this host).
+        self._clear_voice_activation_sticky()
 
     def _is_duplicate_voice_transcript(self, binding: tuple, user_id: int, transcript: str) -> bool:
         """Suppress repeated STT outputs for one recent utterance (voice capture can emit it twice a
@@ -249,6 +274,51 @@ class GatewayVoiceMixin:
             return True
         recent_store[key] = (recent + [(now, normalized)])[-5:]
         return False
+
+    def _get_discord_voice_activation_config(self):
+        """Load (and cache) Discord VC activation config from runner config + env."""
+        from gateway.voice_activation import VoiceActivationConfig
+
+        cached = getattr(self, "_voice_activation_cfg_cache", None)
+        if cached is not None:
+            return cached
+
+        discord_cfg: dict = {}
+        try:
+            if isinstance(self.config, dict):
+                raw = self.config.get("discord") or {}
+            else:
+                raw = getattr(self.config, "discord", None) or {}
+            if isinstance(raw, dict):
+                discord_cfg = raw
+        except Exception:
+            discord_cfg = {}
+
+        # Prefer full YAML when runner config is a partial gateway object.
+        if "voice_activation" not in discord_cfg:
+            try:
+                from hermes_cli.config import load_config
+
+                full = load_config() or {}
+                d = full.get("discord") if isinstance(full, dict) else None
+                if isinstance(d, dict):
+                    discord_cfg = d
+            except Exception:
+                pass
+
+        cfg = VoiceActivationConfig.from_env_and_config(discord_cfg)
+        self._voice_activation_cfg_cache = cfg
+        return cfg
+
+    def _clear_voice_activation_sticky(self, guild_id: Optional[int] = None) -> None:
+        sticky = getattr(self, "_voice_activation_sticky_until", None)
+        if not isinstance(sticky, dict):
+            self._voice_activation_sticky_until = {}
+            return
+        if guild_id is None:
+            sticky.clear()
+        else:
+            sticky.pop(int(guild_id), None)
 
     @staticmethod
     def _cached_user_display_name(client, user_id: int) -> Optional[str]:
@@ -341,11 +411,66 @@ class GatewayVoiceMixin:
             logger.info("Suppressing duplicate voice transcript for guild=%s user=%s: %s",
                         guild_id, user_id, transcript[:100])
             return
+        from gateway.voice_activation import decide_voice_activation
+
+        vacfg = self._get_discord_voice_activation_config()
+        sticky_map = getattr(self, "_voice_activation_sticky_until", None)
+        if not isinstance(sticky_map, dict):
+            sticky_map = {}
+            self._voice_activation_sticky_until = sticky_map
+        sticky_active = float(sticky_map.get(int(guild_id), 0.0) or 0.0) > time.monotonic()
+        decision = decide_voice_activation(
+            transcript,
+            cfg=vacfg,
+            sticky_active=sticky_active,
+        )
+        if not decision.accept:
+            logger.info(
+                "Voice activation drop guild=%s user=%s reason=%s text=%r",
+                guild_id,
+                user_id,
+                decision.reason,
+                (transcript or "")[:120],
+            )
+            if vacfg.debug_echo_drops:
+                with suppress(Exception):
+                    channel = adapter._client.get_channel(text_ch_id)
+                    if channel:
+                        safe = (transcript or "")[:200].replace(
+                            "@everyone", "@\u200beveryone"
+                        ).replace("@here", "@\u200bhere")
+                        await channel.send(
+                            f"**[Voice ignored]** <@{user_id}> (say activation phrase): {safe}"
+                        )
+            return
+
+        if vacfg.enabled and vacfg.sticky_seconds > 0:
+            sticky_map[int(guild_id)] = time.monotonic() + float(vacfg.sticky_seconds)
+
+        if decision.matched_phrase:
+            logger.info(
+                "Voice activation accept guild=%s user=%s phrase=%r sticky=%ss text=%r",
+                guild_id,
+                user_id,
+                decision.matched_phrase,
+                vacfg.sticky_seconds,
+                (transcript or "")[:100],
+            )
+        elif decision.via_sticky:
+            logger.info(
+                "Voice activation sticky guild=%s user=%s text=%r",
+                guild_id,
+                user_id,
+                (transcript or "")[:100],
+            )
+
+        display_text = decision.display_text or transcript
+        agent_text = decision.agent_text or transcript
         # Echo the transcript into the text channel (after auth, with mention sanitization).
         with suppress(Exception):
             channel = adapter._client.get_channel(text_ch_id)
             if channel:
-                safe_text = transcript[:2000].replace("@everyone", "@\u200beveryone")
+                safe_text = display_text[:2000].replace("@everyone", "@\u200beveryone")
                 safe_text = safe_text.replace("@here", "@\u200bhere")
                 await channel.send(t("gateway.voice.transcript_echo", user=user_id, text=safe_text))
         # Bound text channel's channel_prompt and skills: voice input gets the same per-channel
@@ -363,7 +488,7 @@ class GatewayVoiceMixin:
         # Synthetic MessageEvent for the normal pipeline; the SimpleNamespace raw_message lets
         # _get_guild_id() extract guild_id so _send_voice_reply() plays audio in the voice channel.
         event = MessageEvent(
-            source=source, text=transcript, message_type=MessageType.VOICE,
+            source=source, text=agent_text, message_type=MessageType.VOICE,
             raw_message=SimpleNamespace(guild_id=guild_id, guild=None),
             channel_prompt=channel_prompt, auto_skill=auto_skill)
         await adapter.handle_message(event)

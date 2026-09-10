@@ -3475,6 +3475,9 @@ class GatewayRunner(
         self._init_session_store()
         self._init_lifecycle_state()
         self._init_runtime_caches()
+        # Voice activation state stays local to this runner after init extraction.
+        self._voice_activation_sticky_until: dict[int, float] = {}
+        self._voice_activation_cfg_cache = None
         self._init_session_db()
         self._init_registries_and_clocks()
 

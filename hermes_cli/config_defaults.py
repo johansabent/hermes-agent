@@ -1613,6 +1613,15 @@ DEFAULT_CONFIG = {
         # Minimum seconds before force-stopping a VC playback; the adapter probes clip duration and
         # extends this floor so long TTS isn't cut off.
         "voice_playback_timeout_seconds": 120,
+        # Optional activation phrase gate for Discord voice-channel input.
+        # When enabled, speech must begin with one of the configured phrases;
+        # accepted speech opens a short sticky window for natural follow-ups.
+        "voice_activation": {
+            "enabled": False,
+            "phrases": ["ok vise", "okay vise"],
+            "sticky_seconds": 45,
+            "debug_echo_drops": False,
+        },
         # Voice-channel software mixer (plugins/platforms/discord/voice_mixer.py): ambient
         # "thinking" bed, verbal acks and TTS OVERLAP (ambient ducked) vs stop-and-swap.
         "voice_fx": {
