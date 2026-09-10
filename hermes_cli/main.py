@@ -2332,6 +2332,7 @@ def _update_preflight_handled(args) -> bool:
 
     if getattr(args, "check", False):
         # --check honors --branch so its answer matches what update would pull.
+        # Contabo apply lock does not gate this dry-run path.
         branch = _resolve_update_branch(args)
         from hermes_cli.update_cmd import _cmd_update_check
 
@@ -2359,6 +2360,12 @@ def cmd_update(args):
     retarget_to_owning_install(PROJECT_ROOT)
     if _update_preflight_handled(args):
         return
+    from hermes_cli.config import update_apply_block_message
+
+    blocked = update_apply_block_message()
+    if blocked:
+        print(blocked)
+        sys.exit(2)
     gateway_mode = getattr(args, "gateway", False)
 
     _update_io_state = _install_hangup_protection(gateway_mode=gateway_mode)

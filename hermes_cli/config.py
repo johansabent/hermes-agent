@@ -232,6 +232,57 @@ def is_managed() -> bool:
     return get_managed_system() is not None
 
 
+# Install-level apply lock for ``hermes update``. Distinct from ``is_managed()``
+# (NixOS / package-manager write lock) so we can refuse the updater without
+# breaking config/gateway/plugin writes. Marker lives in the operator Hermes
+# home, not the git checkout — it survives a replaced tree. Bypass:
+# ``HERMES_ALLOW_UPDATE=1``.
+_UPDATE_APPLY_BLOCK_NAME = "UPDATE_BLOCKED"
+_UPDATE_APPLY_BLOCK_DEFAULT = (
+    "hermes update is blocked on this host (carried checkout). "
+    "Use the managed tag+carry recipe, not this command. "
+    "Bypass: HERMES_ALLOW_UPDATE=1"
+)
+
+
+def update_apply_block_message() -> Optional[str]:
+    """Return a refusal message if this host forbids applying ``hermes update``.
+
+    ``hermes update --check`` is not gated here — callers must skip this
+    check on the dry-run path. Bypass: ``HERMES_ALLOW_UPDATE=1/true/yes``.
+    """
+    raw = os.getenv("HERMES_ALLOW_UPDATE", "").strip().lower()
+    if raw in _MANAGED_TRUE_VALUES:
+        return None
+
+    seen: Set[Path] = set()
+    candidates: List[Path] = []
+    try:
+        candidates.append(Path.home() / ".hermes" / _UPDATE_APPLY_BLOCK_NAME)
+    except Exception:
+        pass
+    env_home = os.getenv("HERMES_HOME", "").strip()
+    if env_home:
+        candidates.append(Path(env_home).expanduser() / _UPDATE_APPLY_BLOCK_NAME)
+
+    for marker in candidates:
+        try:
+            resolved = marker.expanduser().resolve(strict=False)
+        except (OSError, RuntimeError):
+            resolved = marker
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            if not marker.is_file():
+                continue
+            text = marker.read_text(encoding="utf-8", errors="replace").strip()
+            return text or _UPDATE_APPLY_BLOCK_DEFAULT
+        except OSError:
+            continue
+    return None
+
+
 # Nix installs arrive by several routes (nix run, nix profile, system flake, home-manager) and
 # the running process cannot tell which, so the text names the routes instead of one command.
 _NIX_UPDATE_MSG = (

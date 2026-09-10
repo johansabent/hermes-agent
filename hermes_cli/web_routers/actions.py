@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 
-from hermes_cli.config import format_docker_update_message, recommended_update_command_for_method
+from hermes_cli.config import format_docker_update_message, recommended_update_command_for_method, update_apply_block_message
 from hermes_cli.update_contract import COMMIT_BUILD_UPDATE_MESSAGE, is_commit_build
 from hermes_cli.version_info import get_version_info
 from hermes_cli.web_deps import LateState, late
@@ -241,6 +241,14 @@ def _update_refused(error: str, message: str, update_command: str) -> dict[str, 
 @router.post("/api/hermes/update")
 async def update_hermes():
     """Kick off ``hermes update`` in the background."""
+    blocked = update_apply_block_message()
+    if blocked:
+        message = blocked
+        _record_completed_action("hermes-update", message, exit_code=2)
+        return {
+            "ok": False, "pid": None, "name": "hermes-update", "error": "update_apply_blocked",
+            "message": message, "update_command": "blocked: carried checkout",
+        }
     if is_commit_build(_server_path("PROJECT_ROOT")):
         return _update_refused("commit-build", COMMIT_BUILD_UPDATE_MESSAGE, "")
 
@@ -363,6 +371,11 @@ async def check_hermes_update(force: bool = False, profile: Optional[str] = None
                        source_version=status.get("sourceVersion"))
         payload["commits"] = [{**row, "sha": row["sha"][:7], "at": row["at"] // 1000}
                               for row in status.get("commits", [])[:20]]
+    blocked = update_apply_block_message()
+    if blocked:
+        payload["can_apply"] = False
+        payload["update_command"] = "blocked: carried checkout"
+        payload["message"] = blocked
     return payload
 
 
