@@ -2201,6 +2201,17 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
 
 def _managed_summary_call(agent, api_request_id: str, request, callback, *, retry_count: int):
     from agent import relay_llm
+    from agent.opencode_affinity import merge_session_affinity_headers
+
+    base_url = getattr(agent, "base_url", None)
+    if str(getattr(agent, "api_mode", "") or "") == "anthropic_messages":
+        base_url = getattr(agent, "_anthropic_base_url", None) or base_url
+    request = merge_session_affinity_headers(
+        request,
+        getattr(agent, "provider", None),
+        base_url,
+        getattr(agent, "session_id", None),
+    )
     return relay_llm.execute_current(
         request, callback,
         name=str(getattr(agent, "provider", "") or "provider"), model_name=str(getattr(agent, "model", "") or ""),

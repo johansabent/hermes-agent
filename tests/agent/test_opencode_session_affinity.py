@@ -161,3 +161,63 @@ def test_stateless_oneshot_still_sends_an_opencode_session_header(out_of_turn):
 
     assert opencode_session_headers("opencode-go", None, session_id=None).get("x-opencode-session")
     assert opencode_session_headers("openrouter", "https://openrouter.ai/api/v1", session_id=None) == {}
+
+
+def _chat_response(text: str):
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=text, tool_calls=None),
+                finish_reason="stop",
+            )
+        ],
+        usage=None,
+    )
+
+
+def test_max_iterations_summary_carries_session_header_on_chat(monkeypatch):
+    from unittest.mock import MagicMock
+
+    agent = _agent("opencode-go", "glm-5", "https://opencode.ai/zen/go/v1")
+    agent.client = MagicMock()
+    agent.client.chat.completions.create.return_value = _chat_response("summary")
+    agent._cached_system_prompt = "You are helpful."
+
+    captured = []
+
+    def _execute(request, callback, **_kwargs):
+        captured.append(request)
+        return callback(request)
+
+    monkeypatch.setattr("agent.relay_llm.execute_current", _execute)
+    assert agent._handle_max_iterations(list(_MSGS), 1) == "summary"
+    assert captured[0]["extra_headers"]["x-opencode-session"] == "sess-affinity-1"
+
+
+def test_max_iterations_summary_carries_session_header_on_anthropic(monkeypatch):
+    from unittest.mock import MagicMock
+
+    agent = _agent(
+        "opencode-go",
+        "minimax-m2.7",
+        "https://opencode.ai/zen/go/v1",
+        "anthropic_messages",
+    )
+    agent._cached_system_prompt = "You are helpful."
+    response = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="summary")],
+        stop_reason="end_turn",
+        usage=None,
+    )
+    create = MagicMock(return_value=response)
+    monkeypatch.setattr(agent, "_anthropic_messages_create", create)
+
+    captured = []
+
+    def _execute(request, callback, **_kwargs):
+        captured.append(request)
+        return callback(request)
+
+    monkeypatch.setattr("agent.relay_llm.execute_current", _execute)
+    assert agent._handle_max_iterations(list(_MSGS), 1) == "summary"
+    assert captured[0]["extra_headers"]["x-opencode-session"] == "sess-affinity-1"
