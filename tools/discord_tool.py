@@ -369,6 +369,98 @@ def _create_thread(
     return json.dumps({"success": True, "thread_id": thread["id"], "name": thread.get("name")})
 
 
+_CREATE_CHANNEL_TYPES = frozenset({0, 4})
+
+
+def _create_channel(
+    token: str, guild_id: str, name: str, channel_type: Any = 0,
+    parent_id: str = "", topic: str = "", **_kwargs: Any,
+) -> str:
+    """Create a text channel (type 0) or category (type 4)."""
+    try:
+        type_id = int(0 if channel_type in (None, "") else channel_type)
+    except (TypeError, ValueError):
+        return tool_error("channel_type must be 0 (text) or 4 (category).")
+    if type_id not in _CREATE_CHANNEL_TYPES:
+        return tool_error(f"create_channel supports type 0 (text) or 4 (category), not {type_id}.")
+    body: Dict[str, Any] = {"name": name, "type": type_id}
+    if parent_id:
+        body["parent_id"] = parent_id
+    if topic:
+        body["topic"] = topic
+    ch = _discord_request("POST", f"/guilds/{guild_id}/channels", token, body=body)
+    return json.dumps({"success": True, "id": ch["id"], "name": ch.get("name"), "type": type_id})
+
+
+def _edit_channel(
+    token: str, channel_id: str, name: str = "", topic: str = "",
+    parent_id: str = "", position: Any = None, **_kwargs: Any,
+) -> str:
+    """PATCH name, topic, parent_id, and/or position."""
+    body: Dict[str, Any] = {}
+    if name:
+        body["name"] = name
+    if topic:
+        body["topic"] = topic
+    if parent_id:
+        body["parent_id"] = parent_id
+    if position is not None and position != "":
+        try:
+            body["position"] = int(position)
+        except (TypeError, ValueError):
+            return tool_error("position must be an integer.")
+    if not body:
+        return tool_error("edit_channel requires at least one of: name, topic, parent_id, position")
+    ch = _discord_request("PATCH", f"/channels/{channel_id}", token, body=body)
+    return json.dumps({"success": True, "id": ch.get("id", channel_id), "name": ch.get("name")})
+
+
+def _load_allowed_send_channels() -> Optional[set]:
+    """``discord.allowed_channels`` whitelist, or ``None`` when unrestricted."""
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config()
+    except Exception as exc:
+        logger.debug("discord: could not load config (%s); allowing send_message.", exc)
+        return None
+    raw = (cfg.get("discord") or {}).get("allowed_channels")
+    if raw is None or raw == "" or raw == []:
+        return None
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    elif not isinstance(raw, (list, tuple)):
+        return None
+    names = {str(n).strip() for n in raw if str(n).strip()}
+    if not names or "*" in names:
+        return None
+    return names
+
+
+def _send_message(token: str, channel_id: str, content: str, **_kwargs: Any) -> str:
+    allowed = _load_allowed_send_channels()
+    if allowed is not None and channel_id not in allowed:
+        return tool_error(
+            f"send_message to channel {channel_id} is blocked by discord.allowed_channels.")
+    msg = _discord_request(
+        "POST", f"/channels/{channel_id}/messages", token, body={"content": content})
+    return json.dumps({"success": True, "id": msg["id"], "channel_id": channel_id})
+
+
+def _edit_message(
+    token: str, channel_id: str, message_id: str, content: str, **_kwargs: Any,
+) -> str:
+    msg = _discord_request(
+        "PATCH", f"/channels/{channel_id}/messages/{message_id}", token, body={"content": content})
+    return json.dumps({"success": True, "id": msg.get("id", message_id)})
+
+
+def _react(token: str, channel_id: str, message_id: str, emoji: str, **_kwargs: Any) -> str:
+    encoded = urllib.parse.quote(str(emoji), safe="")
+    _discord_request(
+        "PUT", f"/channels/{channel_id}/messages/{message_id}/reactions/{encoded}/@me", token)
+    return json.dumps({"success": True, "message": f"Reacted with {emoji}."})
+
+
 def _mutation(method: str, path: str, message: str):
     """Body-less write action: ``path``/``message`` are format templates over the action kwargs."""
     def _action(token: str, **kw: Any) -> str:
@@ -405,6 +497,11 @@ _ACTION_MANIFEST = [
     ("unpin_message", _unpin_message, "(channel_id, message_id)", "unpin a message"),
     ("delete_message", _delete_message, "(channel_id, message_id)", "delete a message"),
     ("create_thread", _create_thread, "(channel_id, name)", "create a public thread; optional message_id anchor"),
+    ("create_channel", _create_channel, "(guild_id, name)", "create a text channel or category; optional parent_id/topic/channel_type"),
+    ("edit_channel", _edit_channel, "(channel_id)", "rename, set topic, move (parent_id), or reorder a channel"),
+    ("send_message", _send_message, "(channel_id, content)", "send a message; gated by discord.allowed_channels"),
+    ("edit_message", _edit_message, "(channel_id, message_id, content)", "edit a bot-authored message"),
+    ("react", _react, "(channel_id, message_id, emoji)", "add a unicode emoji reaction"),
     ("add_role", _add_role, "(guild_id, user_id, role_id)", "assign a role"),
     ("remove_role", _remove_role, "(guild_id, user_id, role_id)", "remove a role"),
 ]
@@ -479,7 +576,20 @@ _SCHEMA_PROPERTIES: dict[str, Any] = {
     "role_id": {"type": "string", "description": "Discord role ID."},
     "message_id": {"type": "string", "description": "Discord message ID."},
     "query": {"type": "string", "description": "Member name prefix to search for (search_members)."},
-    "name": {"type": "string", "description": "New thread name (create_thread)."},
+    "name": {"type": "string", "description": "Thread or channel name (create_thread, create_channel, edit_channel)."},
+    "content": {"type": "string", "description": "Message text (send_message, edit_message)."},
+    "emoji": {"type": "string", "description": "Unicode emoji to add (react), e.g. 👍."},
+    "topic": {"type": "string", "description": "Channel topic (create_channel, edit_channel)."},
+    "parent_id": {
+        "type": "string",
+        "description": "Category ID to create under or move into (create_channel, edit_channel).",
+    },
+    "position": {"type": "integer", "description": "Channel position (edit_channel)."},
+    "channel_type": {
+        "type": "integer",
+        "enum": [0, 4],
+        "description": "0 text, 4 category (create_channel, default 0).",
+    },
     "limit": {
         "type": "integer",
         "minimum": 1,
@@ -554,6 +664,11 @@ _ACTION_403_HINT = {
     "unpin_message": f"{_NO_MANAGE_MESSAGES}.",
     "delete_message": f"{_NO_MANAGE_MESSAGES}, or cannot view the channel/message.",
     "create_thread": "Bot lacks CREATE_PUBLIC_THREADS in this channel, or cannot view it.",
+    "create_channel": "Bot lacks MANAGE_CHANNELS in this guild.",
+    "edit_channel": "Bot lacks MANAGE_CHANNELS, or cannot view this channel.",
+    "send_message": "Bot lacks SEND_MESSAGES in this channel, or cannot view it.",
+    "edit_message": "Bot can only edit its own messages, or cannot view this channel.",
+    "react": "Bot lacks ADD_REACTIONS in this channel, or cannot view it.",
     "add_role": (
         f"{_ROLE_HIERARCHY} Roles can only be assigned below the bot's own position in the role hierarchy."),
     "remove_role": _ROLE_HIERARCHY,
@@ -581,7 +696,8 @@ def check_discord_tool_requirements() -> bool:
 # ── handlers ─────────────────────────────────────────────────────────────────
 _HANDLER_DEFAULTS = {
     "guild_id": "", "channel_id": "", "user_id": "", "role_id": "", "message_id": "", "query": "",
-    "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": 1440}
+    "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": 1440,
+    "content": "", "emoji": "", "topic": "", "parent_id": "", "channel_type": 0, "position": None}
 
 
 def _run_discord_action(action: str, valid_actions: dict[str, Any], tool_label: str, **params: Any) -> str:

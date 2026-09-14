@@ -716,3 +716,133 @@ class TestModelToolsIntegration:
         assert discord_admin_tool is not None, "discord_admin should be in the schema"
         actions = discord_admin_tool["function"]["parameters"]["properties"]["action"]["enum"]
         assert actions == ["list_guilds", "server_info"]
+
+
+_NEW_ADMIN_ACTIONS = frozenset({
+    "create_channel", "edit_channel", "send_message", "edit_message", "react",
+})
+
+
+# ---------------------------------------------------------------------------
+# v1 admin: channel create/edit + send/react/edit (no delete_channel)
+# ---------------------------------------------------------------------------
+
+class TestAdminChannelAndMessageActions:
+    @patch("tools.discord_tool._discord_request")
+    def test_create_channel_posts_text_with_parent(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.return_value = {"id": "900", "name": "tmp-vise-smoke"}
+        result = json.loads(discord_admin_handler(
+            action="create_channel",
+            guild_id="111",
+            name="tmp-vise-smoke",
+            parent_id="222",
+        ))
+        assert result["success"] is True
+        assert result["id"] == "900"
+        mock_req.assert_called_once_with(
+            "POST", "/guilds/111/channels", "test-token",
+            body={"name": "tmp-vise-smoke", "type": 0, "parent_id": "222"},
+        )
+
+    @patch("tools.discord_tool._discord_request")
+    def test_create_channel_rejects_unsupported_type(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        result = json.loads(discord_admin_handler(
+            action="create_channel", guild_id="111", name="voice", channel_type=2,
+        ))
+        assert "error" in result
+        mock_req.assert_not_called()
+
+    @patch("tools.discord_tool._discord_request")
+    def test_edit_channel_patches_only_provided_fields(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.return_value = {"id": "11", "name": "renamed", "topic": "hello"}
+        result = json.loads(discord_admin_handler(
+            action="edit_channel", channel_id="11", name="renamed", topic="hello",
+        ))
+        assert result["success"] is True
+        mock_req.assert_called_once_with(
+            "PATCH", "/channels/11", "test-token",
+            body={"name": "renamed", "topic": "hello"},
+        )
+
+    @patch("tools.discord_tool._discord_request")
+    def test_edit_channel_errors_when_no_field(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        result = json.loads(discord_admin_handler(action="edit_channel", channel_id="11"))
+        assert "error" in result
+        mock_req.assert_not_called()
+
+    @patch("tools.discord_tool._discord_request")
+    def test_send_message_posts_content(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"discord": {"allowed_channels": ["11"]}},
+        )
+        mock_req.return_value = {"id": "1001", "content": "hi"}
+        result = json.loads(discord_admin_handler(
+            action="send_message", channel_id="11", content="hi",
+        ))
+        assert result["success"] is True
+        assert result["id"] == "1001"
+        mock_req.assert_called_once_with(
+            "POST", "/channels/11/messages", "test-token",
+            body={"content": "hi"},
+        )
+
+    @patch("tools.discord_tool._discord_request")
+    def test_send_message_rejected_outside_allowlist(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"discord": {"allowed_channels": ["11"]}},
+        )
+        result = json.loads(discord_admin_handler(
+            action="send_message", channel_id="999", content="nope",
+        ))
+        assert "error" in result
+        assert "allowed_channels" in result["error"]
+        mock_req.assert_not_called()
+
+    @patch("tools.discord_tool._discord_request")
+    def test_edit_message_patches_content(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.return_value = {"id": "1001", "content": "edited"}
+        result = json.loads(discord_admin_handler(
+            action="edit_message", channel_id="11", message_id="1001", content="edited",
+        ))
+        assert result["success"] is True
+        mock_req.assert_called_once_with(
+            "PATCH", "/channels/11/messages/1001", "test-token",
+            body={"content": "edited"},
+        )
+
+    @patch("tools.discord_tool._discord_request")
+    def test_react_puts_urlencoded_emoji(self, mock_req, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.return_value = None
+        result = json.loads(discord_admin_handler(
+            action="react", channel_id="11", message_id="1001", emoji="👍",
+        ))
+        assert result["success"] is True
+        mock_req.assert_called_once()
+        method, path, token = mock_req.call_args[0]
+        assert method == "PUT"
+        assert token == "test-token"
+        assert path == "/channels/11/messages/1001/reactions/%F0%9F%91%8D/@me"
+
+    def test_new_actions_live_on_admin_schema_not_core(self, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "tok")
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"discord": {"server_actions": ""}},
+        )
+        _reset_capability_cache()
+        admin_enum = set(get_dynamic_schema_admin()["parameters"]["properties"]["action"]["enum"])
+        core_enum = set(get_dynamic_schema_core()["parameters"]["properties"]["action"]["enum"])
+        assert _NEW_ADMIN_ACTIONS <= admin_enum
+        assert _NEW_ADMIN_ACTIONS.isdisjoint(core_enum)
+        assert "delete_channel" not in admin_enum
+        assert "delete_channel" not in core_enum
