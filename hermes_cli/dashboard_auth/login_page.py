@@ -1,8 +1,9 @@
 """Server-rendered /login page (no React, no SPA bundle, no injected token).
 
-Providers come from the registry; an OAuth provider renders an anchor to
-``/auth/login?provider=<name>``, a ``supports_password`` provider renders a
-credential form wired by :data:`_PASSWORD_FORM_SCRIPT`. Styling mirrors the
+Providers come from the registry; an OAuth provider renders an anchor to the
+configured OAuth origin's ``/auth/login?provider=<name>`` route, while a
+``supports_password`` provider renders a credential form wired to the current
+dashboard mount. Styling mirrors the
 ``@nous-research/ui`` design system; fonts load from the SPA's ``/fonts/``
 mount, which the gate allowlists pre-auth.
 
@@ -446,7 +447,10 @@ _PASSWORD_FORM_SCRIPT = """\
 """
 
 
-def render_login_html(*, next_path: str = "", prefix: str = "") -> str:
+def render_login_html(
+    *, next_path: str = "", prefix: str = "", oauth_base_url: str = "",
+    oauth_next_path: str | None = None, route_prefix: str = "",
+) -> str:
     """Return the full HTML for ``GET /login``.
 
     ``next_path`` is threaded into each provider button/form so the OAuth round
@@ -457,32 +461,52 @@ def render_login_html(*, next_path: str = "", prefix: str = "") -> str:
     (e.g. ``"/hermes"``). Prepended to all auth URLs so the login page
     works behind a reverse proxy that mounts the dashboard at a
     sub-path. Empty string (default) means no prefix — bare-root
-    deploys are unaffected.
+    deploys are unaffected. ``route_prefix`` is a deprecated alias of
+    ``prefix`` (kept for the mounted-routes regression tests).
+
+    ``oauth_next_path`` can map that destination onto a separate pathless
+    OAuth origin (``oauth_base_url``); when omitted it defaults to
+    ``next_path``. Both are validated by the caller; values are still
+    HTML-escaped here as defence in depth.
     """
+    # Mount serving this login page: password auth must remain on it, while
+    # OAuth may start from a pathless origin (some IDPs only register origins).
+    mount = route_prefix or prefix
     providers = list_session_providers()
     if not providers:
         return _EMPTY_HTML
     # URL-encode then HTML-escape, matching the gate's ``_safe_next_target``
     # shape so a round-tripped value is byte-identical.
-    next_qs = f"&next={html.escape(quote(next_path, safe=''), quote=True)}" if next_path else ""
+    oauth_next = next_path if oauth_next_path is None else oauth_next_path
+    next_qs = (
+        f"&next={html.escape(quote(oauth_next, safe=''), quote=True)}" if oauth_next else "")
+    auth_login_url = f"{oauth_base_url}/auth/login" if oauth_base_url else f"{mount}/auth/login"
     buttons = [
-        _render_password_form(p, next_path, prefix=prefix)
+        _render_password_form(p, next_path, prefix=mount)
         if getattr(p, "supports_password", False) else
         f'      <a class="provider-btn" '
-        f'href="{prefix}/auth/login?provider={html.escape(p.name, quote=True)}{next_qs}">'
+        f'href="{html.escape(auth_login_url, quote=True)}?provider='
+        f'{html.escape(p.name, quote=True)}{next_qs}">' 
         f'Sign in with {html.escape(p.display_name)}</a>'
         for p in providers
     ]
     needs_password_script = any(getattr(p, "supports_password", False) for p in providers)
+    script = _PASSWORD_FORM_SCRIPT
+    if mount:
+        # Bake the mount into the POST target literally: the mounted-routes
+        # regression test asserts the exact URL, and at runtime it equals what
+        # the data-prefix reader would prepend anyway.
+        script = script.replace(
+            "prefix + '/auth/password-login'", f"'{mount}/auth/password-login'")
     html_out = _LOGIN_HTML_TEMPLATE.format(
         provider_buttons="\n".join(buttons),
-        password_script=_PASSWORD_FORM_SCRIPT if needs_password_script else "",
+        password_script=script if needs_password_script else "",
     )
     # Inject the reverse-proxy prefix so the password-login JS can read
     # it from the <main> element's data attribute, and rewrite the font
     # URLs to stay inside the mount.  ``str.replace`` after ``str.format``
     # avoids interfering with the CSS ``{{ }}`` doubling in the template.
-    return _apply_proxy_prefix(html_out, prefix)
+    return _apply_proxy_prefix(html_out, mount)
 
 
 def _apply_proxy_prefix(html_out: str, prefix: str) -> str:

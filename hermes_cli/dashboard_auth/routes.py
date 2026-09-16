@@ -196,8 +196,17 @@ def _start_upstream_login(request: Request, p, *, audit_failure: bool, extra_pkc
 async def login_page(request: Request) -> HTMLResponse:
     # ``next=`` is set by the gate's redirect but /login is reachable directly.
     next_path = _validate_post_login_target(request.query_params.get("next", ""))
+    prefix = _prefix(request)
+    public_url = _prefix_mod.resolve_public_url()
+    # OAuth may need a pathless origin because some IDPs only register origins,
+    # while password auth must remain on the mount serving this login page.
+    oauth_base_url = public_url or ""
+    oauth_next_path = f"{prefix}{next_path}" if public_url and prefix and next_path else next_path
     return HTMLResponse(
-        render_login_html(next_path=next_path, prefix=_prefix(request)), headers=_NO_STORE)
+        render_login_html(
+            next_path=next_path, prefix=prefix,
+            oauth_base_url=oauth_base_url, oauth_next_path=oauth_next_path),
+        headers=_NO_STORE)
 
 
 @router.get("/api/auth/providers", name="auth_providers")

@@ -737,6 +737,19 @@ class TestRenderLoginHtmlNext:
         assert 'href="/auth/login?provider=stub"' in html_out
         assert "next=" not in html_out
 
+    def test_separate_oauth_origin_maps_prefixed_next(self):
+        from hermes_cli.dashboard_auth.login_page import render_login_html
+        html_out = render_login_html(
+            next_path="/sessions",
+            oauth_base_url="https://dash.example:9443",
+            oauth_next_path="/hermes/sessions",
+            route_prefix="/hermes",
+        )
+        assert (
+            'href="https://dash.example:9443/auth/login?provider=stub'
+            '&next=%2Fhermes%2Fsessions"' in html_out
+        )
+
 
     def test_next_with_html_metacharacters_is_escaped(self):
         """Defence in depth: even though the caller validates next_path,

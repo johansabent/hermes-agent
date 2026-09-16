@@ -458,6 +458,15 @@ def test_client_ip_uses_asgi_peer_not_forwarded_header(peer: tuple[str, int] | N
 
 class TestLoginPageRender:
 
+    def test_password_provider_posts_to_current_mount(self):
+        clear_providers()
+        register_provider(PasswordProvider())
+        try:
+            html = render_login_html(route_prefix="/hermes")
+            assert "fetch('/hermes/auth/password-login'" in html
+        finally:
+            clear_providers()
+
     def test_oauth_only_page_stays_script_free(self):
         clear_providers()
         register_provider(StubAuthProvider())
