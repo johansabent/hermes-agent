@@ -87,7 +87,7 @@ async def test_dashboard_check_disables_apply_but_stays_read_only(monkeypatch):
     monkeypatch.setattr(actions, "detect_install_method", lambda _root: "git")
     monkeypatch.setattr(actions, "update_apply_block_message", lambda: "managed replay required")
     monkeypatch.setattr("hermes_cli.banner.check_for_updates", lambda: 2)
-    monkeypatch.setattr(actions, "_recent_upstream_commits", lambda: [])
+    monkeypatch.setattr("hermes_cli.banner.upstream_commits_behind", lambda: [])
 
     result = await actions.check_hermes_update()
 
