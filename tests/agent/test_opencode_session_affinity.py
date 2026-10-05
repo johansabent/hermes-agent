@@ -210,7 +210,7 @@ def test_max_iterations_summary_carries_session_header_on_anthropic(monkeypatch)
         usage=None,
     )
     create = MagicMock(return_value=response)
-    monkeypatch.setattr(agent, "_anthropic_messages_create", create)
+    monkeypatch.setattr(agent, "_interruptible_api_call", create)
 
     captured = []
 

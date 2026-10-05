@@ -241,6 +241,9 @@ def _update_refused(error: str, message: str, update_command: str) -> dict[str, 
 @router.post("/api/hermes/update")
 async def update_hermes():
     """Kick off ``hermes update`` in the background."""
+    if is_commit_build(_server_path("PROJECT_ROOT")):
+        return _update_refused("commit-build", COMMIT_BUILD_UPDATE_MESSAGE, "")
+
     blocked = update_apply_block_message()
     if blocked:
         message = blocked
@@ -249,9 +252,6 @@ async def update_hermes():
             "ok": False, "pid": None, "name": "hermes-update", "error": "update_apply_blocked",
             "message": message, "update_command": "blocked: carried checkout",
         }
-    if is_commit_build(_server_path("PROJECT_ROOT")):
-        return _update_refused("commit-build", COMMIT_BUILD_UPDATE_MESSAGE, "")
-
     if _dashboard_local_update_managed_externally():
         message = _MANAGED_EXTERNALLY_MESSAGE + " The built-in local updater is disabled here."
         # No runnable command exists here: the outer launcher/image owns updates.

@@ -177,6 +177,3 @@ def test_breakdown_reports_largest_retained_tool_results_without_raw_content():
     assert top[0]["chars"] == len(skill_result)
     assert top[0]["tokens"] > 13_000
     assert "SECRETISH" not in json.dumps(top)
-
-
-

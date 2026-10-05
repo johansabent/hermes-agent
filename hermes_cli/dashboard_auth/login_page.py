@@ -486,7 +486,7 @@ def render_login_html(
         if getattr(p, "supports_password", False) else
         f'      <a class="provider-btn" '
         f'href="{html.escape(auth_login_url, quote=True)}?provider='
-        f'{html.escape(p.name, quote=True)}{next_qs}">' 
+        f'{html.escape(p.name, quote=True)}{next_qs}">'
         f'Sign in with {html.escape(p.display_name)}</a>'
         for p in providers
     ]
