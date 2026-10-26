@@ -1249,6 +1249,11 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--no-duration-cache",
+        action="store_true",
+        help="Do not write the runner's duration cache (for read-only candidate checkouts).",
+    )
+    parser.add_argument(
         "--fail-on-skip",
         action="store_true",
         help=(
@@ -1286,7 +1291,7 @@ def main() -> int:
     OUR_FLAGS = {
         "-h", "--help", "-j", "--jobs", "--paths", "--include-integration",
         "--file-timeout", "--file-retries", "--slice", "--generate-slices", "--files",
-        "--files-from", "--fail-on-skip",
+        "--files-from", "--fail-on-skip", "--no-duration-cache",
     }
     # pytest short flags that consume the NEXT token as their value.
     PYTEST_VALUE_FLAGS = {"-k", "-m", "-p", "-o", "-c", "-r", "-W"}
@@ -1618,7 +1623,7 @@ def main() -> int:
     clean_times = _clean_pass_durations(
         file_times, failures, _FLAKY_RESULTS,
     )
-    if clean_times:
+    if clean_times and not args.no_duration_cache:
         _save_durations(clean_times, repo_root)
         print(f"  Durations cached to {_DURATIONS_FILE} ({len(clean_times)} files)")
 
