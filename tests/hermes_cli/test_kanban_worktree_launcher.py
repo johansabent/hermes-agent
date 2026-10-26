@@ -27,12 +27,13 @@ def checkout_pair(tmp_path, monkeypatch):
         package = tree / "hermes_cli"
         package.mkdir(parents=True)
         (package / "__init__.py").write_text("", encoding="utf-8")
-        (package / "main.py").write_text(
+        probe = (
             "import json, os, pathlib, hermes_cli\n"
             "print(json.dumps({'tree': str(pathlib.Path(hermes_cli.__file__).parent.parent), "
-            "'cwd': os.getcwd(), 'terminal_cwd': os.environ.get('TERMINAL_CWD')}))\n",
-            encoding="utf-8",
+            "'cwd': os.getcwd(), 'terminal_cwd': os.environ.get('TERMINAL_CWD')}))\n"
         )
+        (package / "main.py").write_text(probe, encoding="utf-8")
+        (package / "kanban_worker_client.py").write_text(probe, encoding="utf-8")
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: home)
@@ -110,7 +111,9 @@ def test_module_worker_imports_running_tree_from_worktree(checkout_pair, monkeyp
     with monkeypatch.context() as spawn_patch:
         spawn_patch.setattr(subprocess, "Popen", FakePopen)
         dispatch._default_spawn(task, str(workspace))
-    assert captured["cmd"][:3] == [sys.executable, "-m", "hermes_cli.main"]
+    assert captured["cmd"] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    assert captured["env"]["PYTHONSAFEPATH"] == "1"
+    assert captured["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(parent)
     result = subprocess.run(
         captured["cmd"], cwd=captured["cwd"], env=captured["env"],
         capture_output=True, text=True, timeout=30,
@@ -121,15 +124,46 @@ def test_module_worker_imports_running_tree_from_worktree(checkout_pair, monkeyp
     }
 
 
-def test_safe_module_import_keeps_file_tools_anchored(tmp_path):
+def test_safe_module_import_keeps_file_tools_anchored(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    env = dict(os.environ, TERMINAL_CWD=str(workspace), TERMINAL_ENV="local")
-    dispatch._propagate_module_import_root(dispatch._module_hermes_argv(), env)
-    # Import from the installed tree, but keep relative file operations in the task.
+    # A task's cwd offers both a competing entry module and a competing tools
+    # package. Execute the real dispatch env, not a hand-built approximation.
+    for name in ("hermes_cli", "tools"):
+        package = workspace / name
+        package.mkdir()
+        (package / "__init__.py").write_text("raise RuntimeError('workspace imported')\n", encoding="utf-8")
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    captured = {}
+
+    class FakePopen:
+        pid = 4242
+
+        def __init__(self, cmd, **kwargs):
+            captured.update(cmd=cmd, env=kwargs["env"], cwd=kwargs["cwd"])
+
+    task = kb.Task(
+        id="t_file_tools", title="file tools", body=None, assignee="worker", status="ready",
+        priority=0, created_by=None, created_at=0, started_at=None, completed_at=None,
+        workspace_kind="worktree", workspace_path=str(workspace), claim_lock=None,
+        claim_expires=None, tenant=None, branch_name=None,
+    )
+    with monkeypatch.context() as spawn_patch:
+        spawn_patch.setattr(subprocess, "Popen", FakePopen)
+        dispatch._default_spawn(task, str(workspace))
+    assert captured["cmd"] == [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    # Import the actual worker client (without contacting an owner), and the
+    # actual file resolver under exactly the env/cwd used to spawn that client.
     result = subprocess.run(
-        [sys.executable, "-c", "from tools.file_tools_paths import _resolve_base_dir; print(_resolve_base_dir())"],
-        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+        [sys.executable, "-c",
+         "import json, hermes_cli.kanban_worker_client as worker; "
+         "from tools.file_tools_paths import _resolve_base_dir; "
+         "print(json.dumps([worker.__file__, str(_resolve_base_dir())]))"],
+        cwd=captured["cwd"], env=captured["env"], capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == str(workspace)
+    worker_file, base_dir = json.loads(result.stdout)
+    assert Path(worker_file).resolve() == Path(dispatch.__file__).parent / "kanban_worker_client.py"
+    assert base_dir == str(workspace)
