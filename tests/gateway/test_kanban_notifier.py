@@ -166,7 +166,7 @@ def test_active_named_profile_subscription_is_delivered(tmp_path, monkeypatch):
     assert len(adapter.sent) == 1
     message = adapter.sent[0]["text"]
     assert tid in message
-    assert "blocked" in message
+    assert message.startswith("BLOQUEADA [")
 
 
 def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
@@ -324,7 +324,7 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
 
     # First crash delivered.
     assert len(adapter.sent) == 1
-    assert "stopped unexpectedly" in adapter.sent[0]["text"].lower()
+    assert adapter.sent[0]["text"].startswith("FALHOU [")
 
     # Subscription survives — the cursor advanced past event #1, but the
     # row is still there.
@@ -352,7 +352,7 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
         f"Second crashed event should also notify; got {len(adapter.sent)} "
         f"deliveries (texts: {[d['text'] for d in adapter.sent]})"
     )
-    assert "stopped unexpectedly" in adapter.sent[1]["text"].lower()
+    assert adapter.sent[1]["text"].startswith("FALHOU [")
 
 
 def test_notifier_subscription_survives_done_reopen_until_archive(

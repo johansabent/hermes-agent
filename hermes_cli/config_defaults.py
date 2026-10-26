@@ -1911,6 +1911,16 @@ DEFAULT_CONFIG = {
         # kanban_create is called from a session with a persistent delivery channel. Disable for
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         "auto_subscribe_on_create": True,
+        # Explicit opt-in destination per creating profile (also CLI/dashboard).
+        "default_telegram_chat_id": "",
+        "default_telegram_profile": "",
+        # Report email is independent of chat/wake cursors. The selected platform sends
+        # in email mode; configuration and secrets remain in the subscriber profile.
+        "report_email": True,
+        "report_email_platform": "email",
+        # Per-board overrides: {"board-slug": {"report_email": False}} or
+        # {"board-slug": {"report_email_platform": "inkbox"}}.
+        "report_board_overrides": {},
         # Poll and deliver Kanban subscriptions from this gateway. Disable on profiles that do
         # not own notification subscriptions to avoid an idle five-second board probe.
         "notify_in_gateway": True,

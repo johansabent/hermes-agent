@@ -237,6 +237,7 @@ class _Collector:
         self.profile_adapters = getattr(runner, "_profile_adapters", {})
         self.notifier_profiles = {notifier_profile}
         self.notifier_profiles.update(str(p).strip() for p in self.profile_adapters if str(p).strip())
+        self.notifier_profiles.update((getattr(runner, "_profile_configs", {}) or {}).keys())
         config = getattr(runner, "config", None)
         if getattr(config, "multiplex_profiles", False):
             self.notifier_profiles.update(
@@ -250,9 +251,8 @@ class _Collector:
             *(_platform_names(m) for m in self.profile_adapters.values()))
 
     def collect(self) -> list[dict]:
-        if not self.active_platforms:
-            logger.debug("kanban notifier: no connected adapters; skipping tick")
-            return self.deliveries
+        # Email has its own durable outbox: disconnected chat adapters must not
+        # suppress SMTP, including when there are no chat transports at all.
         # Poll each resolved DB path once: several slugs can map to one DB when
         # HERMES_KANBAN_DB pins the board path. The whole tick resolves pin-first:
         # on a dispatcher-pinned box each enumerated slug must map to the pinned
@@ -285,8 +285,8 @@ class _Collector:
                          "for board %s (%s); falling back to writable open", slug, exc)
             return True
         if count == 0:
-            logger.debug("kanban notifier: board %s has no subscriptions owned by %s; skipping open",
-                         slug, sorted(self.notifier_profiles))
+            from hermes_cli.kanban_report_state import has_pending
+            return has_pending(self.kb.kanban_db_path(slug))
         return count != 0
 
     def _gc_stale_subs(self, conn: Any, slug: str) -> None:
@@ -332,6 +332,9 @@ class _Collector:
             logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
             return
         try:
+            from hermes_cli import kanban_report_state as reports
+            subs = _kbn().list_notify_subs(conn, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
+            reports.enqueue(conn, subs)
             if self.gc_due:
                 self._gc_stale_subs(conn, slug)
             # No explicit init_db(): connect() already runs the migration once per
@@ -344,11 +347,15 @@ class _Collector:
                 try:
                     claimed = self._claim_for_sub(conn, slug, sub)
                     if claimed is not None:
+                        claimed["db_path"] = str(Path(conn.execute("PRAGMA database_list").fetchone()[2]))
                         self.deliveries.append(claimed)
                 except Exception as sub_exc:
                     # One bad subscription must not block the rest of the tick.
                     logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
                                    sub.get("task_id"), slug, sub_exc)
+            for job in reports.pending(conn, self.notifier_profiles, self.include_unowned):
+                job.update(board=slug, db_path=str(Path(conn.execute("PRAGMA database_list").fetchone()[2])))
+                self.deliveries.append(job)
         finally:
             conn.close()
 
@@ -569,6 +576,11 @@ class _KanbanNotification:
             self.wake_handoff = handoff
         if review_detail is not None:
             self.wake_review_detail = review_detail
+        if self.platform_str == "telegram":
+            from hermes_cli.kanban_report import verdict_for
+            from gateway.kanban_report_delivery import report
+            # Non-closeout status bookkeeping must not be labeled BLOQUEADA.
+            msg = report(self, ev)["telegram"] if verdict_for(ev.kind) else msg.replace("@", "")[:800]
         return msg
 
     def build_wake_text(self) -> None:
@@ -730,7 +742,8 @@ class _KanbanNotification:
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue
             try:
-                if await self._send_event(ev, msg) is False:
+                from gateway.kanban_report_delivery import send_ping
+                if await send_ping(self, ev, msg) is False:
                     continue
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
@@ -745,11 +758,23 @@ class _KanbanNotification:
                 return False
         return True
 
+    async def _deliver_email_report(self, ev: Any) -> bool:
+        from gateway.kanban_report_delivery import email
+        return await email(self, ev)
+
+    async def _deliver_emails(self) -> None:
+        async with self._owner_scope():
+            for ev in self.d["events"]:
+                await self._deliver_email_report(ev)
+
     async def deliver(self) -> None:
         try:
             self.plat = self.platform_cls(self.platform_str)
         except ValueError:
             await self.advance()
+            return
+        if self.d.get("email_only"):
+            await self._deliver_emails()
             return
         # Recheck the exact route after claiming: config/adapters can change between ticks. The
         # recheck reads the served profile's session store for a stateless destination, so it runs
@@ -757,6 +782,7 @@ class _KanbanNotification:
         adapter = await asyncio.to_thread(
             _adapter_for_subscription, self.runner, self.plat, self.sub, self.sub_profile or None)
         if adapter is None:
+            await self._deliver_emails()
             logger.debug("kanban notifier: adapter %s disconnected before delivery for %s; rewinding claim",
                          self.platform_str, self.task_id)
             await self.rewind()
@@ -768,7 +794,10 @@ class _KanbanNotification:
         # Pings, artifact uploads (media policy) and the wake text (display.language) all read the
         # SUBSCRIBER profile's config; the notifier thread itself runs in the launch profile's scope.
         async with self._owner_scope():
-            if not await self._send_pings():
+            chat_ok = await self._send_pings()
+            for ev in self.d["events"]:
+                await self._deliver_email_report(ev)
+            if not chat_ok:
                 return
             # All text pings delivered (or skipped for non-push / wake-only).
             original_events = self.d["events"]

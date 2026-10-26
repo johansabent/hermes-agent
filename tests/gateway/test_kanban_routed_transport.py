@@ -29,10 +29,12 @@ def setup_runner(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_DB", str(home / "kanban.db"))
+    from hermes_cli.config import atomic_config_write
+    atomic_config_write(home / 'config.yaml', {'kanban': {'report_email': False}})
     for name in ("yuki", "other"):
         profile = home / "profiles" / name
         profile.mkdir(parents=True)
-        (profile / "config.yaml").write_text("{}\n", encoding="utf-8")
+        atomic_config_write(profile / 'config.yaml', {'kanban': {'report_email': False}})
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.adapters = {Platform.DISCORD: RecordingAdapter()}
     runner._profile_adapters = {"yuki": {}}
@@ -59,7 +61,9 @@ def completion(*, profile="yuki", metadata=None, chat="post", thread="post",
 
 
 def collect(runner):
-    return _notifier_collect(runner, kb, notifier_profile="default", gc_due=False, gc_retention_days=30)
+    # These invariants exercise chat authorization, not the independent email outbox.
+    return [row for row in _notifier_collect(runner, kb, notifier_profile="default", gc_due=False,
+                                           gc_retention_days=30) if not row.get('email_only')]
 
 
 async def deliver(runner, rows):

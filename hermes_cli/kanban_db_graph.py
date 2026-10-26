@@ -10,6 +10,8 @@ def inherit_creator_origin(
     created_at: int,
 ) -> None:
     """Copy durable origin inside creation's transaction, never adding dependencies."""
+    from hermes_cli.kanban_report_policy import provision
+    provision(conn, task_id, created_at)
     if not creator_task_id:
         return
     from hermes_cli.kanban_db import _inherit_notify_subs

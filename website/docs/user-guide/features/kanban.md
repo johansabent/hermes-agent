@@ -834,6 +834,11 @@ Config knobs (all under `kanban:` in `~/.hermes/config.yaml`):
 | `auto_subscribe_on_create` | `true` | When `kanban_create` runs inside a persistent gateway/TUI session, terminal events resume that originating agent with a synthetic status turn. Set to `false` for passive completion or to require explicit `kanban_notify-subscribe` calls. Independent of `auto_decompose`. |
 | `notify_in_gateway` | `true` | Poll and deliver Kanban subscriptions from this gateway. Set to `false` on profiles that own no notification subscriptions to stop the idle five-second notifier poll. Independent of `dispatch_in_gateway`; non-dispatch gateways may still own profile-specific delivery adapters. |
 | `done_sub_retention_days` | `30` | Notify subscriptions survive `done` (reopen-safe) and are removed on `archived`. The notifier GC purges subscriptions whose task has been `done` or `blocked` with no new events for this many days, bounding sub-table growth on boards that never archive. `0` disables the sweep. |
+| `default_telegram_chat_id` | `""` | Explicit opt-in Telegram destination for new tasks on every board, through the shared DB creation seam (CLI, dashboard, tools and decomposition). Independent of origin auto-subscribe; an inherited origin never skips this target. No environment-variable fallback. |
+| `default_telegram_profile` | `""` | Owner of that Telegram destination. Empty means the creating profile, not the multiplexer's launch profile. Configure a served owner authorized for that chat. |
+| `report_email` | `true` | Send full reports to each subscriber owner's email home channel, independently of chat/wake. Missing provider, target or provider config leaves a durable failed delivery, not silent success. Requires an active task subscription. |
+| `report_email_platform` | `email` | Registered platform used for report delivery. The selected platform's standalone sender receives the logical email recipient and report subject/body; there is no fallback. Configure its enablement and credentials in each subscriber owner's profile. |
+| `report_board_overrides` | `{}` | Per-subscriber-profile overrides by board slug, for example `{"canary-closeout": {"report_email": false}, "new-canary-board": {"report_email_platform": "inkbox"}}`. |
 
 And the two auxiliary LLM slots:
 
@@ -1248,7 +1253,15 @@ Coverage window: desktop notifications ride the live event stream, so they fire 
 
 ## Gateway notifications
 
-When you run `/kanban create …` from the gateway (Telegram, Discord, Slack, etc.), the originating chat is automatically subscribed to the new task. The gateway's background notifier polls `task_events` every few seconds and delivers one message per terminal event (`completed`, `blocked`, `gave_up`, `crashed`, `timed_out`) to that chat. Completed tasks also send the first line of the worker's `--result` so you see the outcome without having to `/kanban show`.
+When you run `/kanban create …` from the gateway (Telegram, Discord, Slack, etc.), the originating chat is automatically subscribed to the new task. The gateway's background notifier polls `task_events` every few seconds. Telegram reports use a short PT-BR verdict-first template (at most 800 characters, no `@` mentions), with summary/reason, local date/time and a details command. Email receives the full report with a real MIME Subject, full event-run handoff, metadata, attachments and related child statuses. The email is not truncated to Telegram's limit.
+
+Email reports cover `completed`, `blocked`, `gave_up`, `crashed`, `timed_out`, `review_requested` and `changes_requested`; `archived`/`unblocked` remain silent. Parent reports summarize real outgoing dependencies and creation/decomposition lineage, including reverse-link fan-in roots. Closing a dependency can release its children; the report does not assume those children are already done.
+
+Provision the default Telegram target explicitly in **every creating profile** (or an approved managed config overlay). Profiles do not inherit the launch profile's config. Set `kanban.default_telegram_chat_id` and `kanban.default_telegram_profile` through `hermes -p <creator> config set ...`; these apply to all boards and creation surfaces in that profile. Set `kanban.report_email_platform` to a registered platform such as `inkbox` (globally or for one board with `report_board_overrides`). The selected platform must be enabled and configured in each subscriber owner's profile; the existing email home channel remains the logical recipient. Credentials stay in that owner's secret scope, and an unavailable selected provider fails closed without falling back to SMTP. This documentation does not activate delivery or authorize configuration changes.
+
+Email work is persisted before chat cursors advance, in dedicated `kanban_report_outbox` and `kanban_report_receipts` tables inside each board DB. Receipt identity is physical board DB + task + event + channel + recipient (chat topics/scopes included). Two chat subscriptions targeting the same email do not duplicate it. Provider failure does not hold chat/wake progress; chat failure/disconnection does not suppress email reports. Pending email retries survive unsubscribe/GC and process restarts. Failure classifications are logged and carried in the next retry's warnings without persisting raw transport exceptions. `report_email: false` explicitly settles pending email obligations for that owner/board.
+
+Operational guarantees are bounded: external send and SQLite acknowledgement are not atomic. A crash after external acceptance but before receipt commit may duplicate a delivery. The inherited chat claim-before-delivery cursor is still not a crash-recoverable queue; email now has a separate durable outbox. Rejected wakes do not repeat checkpointed email or chat. Existing gateways do **not** automatically import changed Python modules; deployment requires an approved activation procedure, not an unverified hot-reload claim.
 
 You can manage subscriptions explicitly from the CLI — useful when a script / cron job wants to notify a chat it didn't originate from:
 
@@ -1261,7 +1274,7 @@ hermes kanban notify-unsubscribe t_abcd \
     --platform telegram --chat-id 12345678 --thread-id 7
 ```
 
-A subscription removes itself automatically once the task reaches `done` or `archived`; no cleanup needed.
+A subscription removes itself automatically on `archived`; `done` remains reopen-safe until the configured stale-subscription GC window.
 
 **Discord threads under `profile_routes`:** when the gateway multiplexes profiles and routes a *channel*
 to a profile, a subscription created from the CLI for a *thread* in that channel needs the thread's route
