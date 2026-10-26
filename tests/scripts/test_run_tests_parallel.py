@@ -612,7 +612,9 @@ def test_files_from_dash_reads_the_list_from_stdin(tmp_path: Path) -> None:
     """--files-from - reads the list from stdin."""
     probe_dir = _make_probe_dir(tmp_path)
 
-    repo_root = Path(__file__).resolve().parent.parent.parent
+    # The runner persists durations beside itself; never point this probe at
+    # the real checkout when the sibling runner tests already use a copy.
+    repo_root = _probe_root(tmp_path)
     runner = repo_root / "scripts" / "run_tests_parallel.py"
     proc = subprocess.run(
         [sys.executable, str(runner), "--files-from", "-",
