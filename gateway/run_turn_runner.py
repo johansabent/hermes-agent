@@ -212,6 +212,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     # ── stream consumer / interim commentary wiring ─────────────────────────────────────────
 
     def _setup_stream_consumer(self, platform_key):
+        from gateway.adapter_capabilities import supports_chat_updates
         ctx = self._ctx
         if ctx.mute_notification_reply:
             return None, None, None, False
@@ -225,21 +226,22 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             scfg = StreamingConfig()
         # display.platforms.<plat>.streaming may disable streaming per platform; None = follow global.
         plat_streaming = ctx.resolve_display_setting(ctx.user_config, platform_key, "streaming")
-        want_stream_deltas = not ctx.scheduled_heartbeat and scfg.enabled_for(plat_streaming)
-        # A finite (`-z`, `chat -q`) viewer prints only the terminal reply, like the classic quiet
-        # CLI that never wired commentary. Commentary it cannot see must not be recorded as a
-        # delivery, or a final that arrives as commentary (codex app-server) suppresses the reply.
-        want_interim_messages = (bool(ctx.interim_assistant_messages_enabled) and not ctx.scheduled_heartbeat
-                                 and not _finite_viewer_turn())
+        adapter = self._runner._delivery_adapter_for(ctx.source)
+        supports_incremental_stream = adapter is not None and (
+            getattr(adapter, "SUPPORTS_MESSAGE_EDITING", True)
+            or bool(getattr(adapter, "SUPPORTS_NATIVE_STREAMING", False))
+        )
+        want_stream_deltas = not ctx.scheduled_heartbeat and scfg.enabled_for(plat_streaming) and supports_incremental_stream
+        # Finite viewers only print the terminal reply; preserve upstream dedup semantics.
+        want_interim_messages = (
+            bool(ctx.interim_assistant_messages_enabled) and not ctx.scheduled_heartbeat
+            and not _finite_viewer_turn()
+            and supports_chat_updates(adapter, ctx.source.chat_id, "supports_interim_messages")
+        )
         if want_stream_deltas or want_interim_messages:
             try:
                 from gateway.stream_consumer import GatewayStreamConsumer
-                adapter = self._runner._delivery_adapter_for(ctx.source)
                 if adapter:
-                    supports_incremental_stream = (
-                        getattr(adapter, "SUPPORTS_MESSAGE_EDITING", True)
-                        or bool(getattr(adapter, "SUPPORTS_NATIVE_STREAMING", False))
-                    )
                     consumer_stream_deltas = want_stream_deltas and supports_incremental_stream
                     consumer_cfg, pause_typing_before_finalize = self._runner._build_stream_consumer_config(
                         ctx.source, scfg, adapter,
@@ -258,9 +260,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                         initial_reply_to_id=ctx.event_message_id, run_still_current=ctx._run_still_current,
                     )
                     ctx.stream_consumer_holder[0] = stream_consumer
-                    # #105341: a consumer created only for interim commentary (text streaming off)
-                    # is never fed the final reply's deltas — mark it so the duplicate-risk
-                    # diagnostic in ``_run_agent_mark_streamed_delivery`` stays silent.
+                    # Interim-only consumers never receive the final reply's deltas (#105341).
                     stream_consumer.stream_deltas_enabled = consumer_stream_deltas
             except Exception as err:
                 logger.debug("Could not set up stream consumer: %s", err)
@@ -315,7 +315,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 return
             if stream_consumer is not None:
                 stream_consumer.on_segment_break() if already_streamed else stream_consumer.on_commentary(text)
-            elif not already_streamed and ctx._status_adapter and str(text or "").strip():
+            elif want_interim_messages and not already_streamed and ctx._status_adapter and str(text or "").strip():
                 self._send_status_text(text, ctx._status_thread_metadata, "interim_assistant_callback scheduling error")
 
         return stream_consumer, stream_delta_cb, interim_assistant_cb, want_interim_messages

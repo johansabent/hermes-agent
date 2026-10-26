@@ -1002,6 +1002,7 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
 
     def _run_agent_display_settings(self, source: SessionSource) -> GatewayRunner._RunAgentDisplay:
         """Resolve per-platform display, progress, status and streaming-surface settings for a turn."""
+        from gateway.adapter_capabilities import supports_chat_updates
         from gateway.run import (
             _gateway_platform_value, _has_platform_display_override, _load_gateway_config,
             _platform_config_key,
@@ -1071,7 +1072,7 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
 
         # Webhooks can't edit messages, so tool progress / log mode are off there.
         is_webhook = source.platform == Platform.WEBHOOK
-        tool_progress_enabled = progress_mode not in {"off", "log"} and not is_webhook
+        tool_progress_enabled = progress_mode not in {"off", "log"} and not is_webhook and supports_chat_updates(adapter, source.chat_id, "supports_progress_updates")
         # Live status for text-rendering typing indicators (Slack); independent of tool_progress.
         _live_status_mode = resolve_display_setting(user_config, platform_key, "live_status", "full")
         _live_status_adapter = (
@@ -1084,13 +1085,11 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
         interim_assistant_messages_mode = _display_surface_mode(
             "interim_assistant_messages", default=True, require_platform_override_for={Platform.MATTERMOST},
         )
-        interim_assistant_messages_enabled = not is_webhook and interim_assistant_messages_mode != "off"
+        interim_assistant_messages_enabled = not is_webhook and interim_assistant_messages_mode != "off" and supports_chat_updates(adapter, source.chat_id, "supports_interim_messages")
         _thinking_enabled = _display_surface_mode(
             "thinking_progress", default=False, require_platform_override_for={Platform.MATTERMOST},
-        ) != "off"
-        # Slack-native task cards need the progress queue even with text tool_progress off.
-        # Slack-native task cards (#29483): when the Slack adapter's opt-in is set, tool progress renders as
-        # native plan/task cards via chat.startStream — the progress queue is needed even though Slack keeps
+        ) != "off" and supports_chat_updates(adapter, source.chat_id, "supports_progress_updates")
+        # Slack's opt-in task cards (#29483) need the progress queue even though Slack keeps
         # ordinary text tool_progress off by default (requiring both flags would silently leave the native
         # feature inactive).
         # Cards are still tool progress. Slack's TIER default (``off``) only quiets the text lane so
@@ -2233,7 +2232,8 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
         source, session_key, agent_holder = turn_ctx.source, turn_ctx.session_key, turn_ctx.agent_holder
         _status_thread_metadata = turn_ctx._status_thread_metadata
         _notify_adapter = self._delivery_adapter_for(source)
-        if not _notify_adapter:
+        from gateway.adapter_capabilities import supports_chat_updates
+        if not _notify_adapter or not supports_chat_updates(_notify_adapter, source.chat_id, "supports_interim_messages"):
             return
         _heartbeat_msg_id: Optional[str] = None
         while True:

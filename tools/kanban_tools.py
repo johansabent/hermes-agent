@@ -1241,6 +1241,11 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
         target = _resolve_notify_target()
         if target is None:
             return False  # CLI / cron / test — no persistent channel
+        # Email is a letter, not a task-event feed. Explicit notify-subscribe
+        # remains available; never implicitly attach worker chatter to a reply.
+        if (target["platform"] == "email" or any(
+                str(target.get(key) or "").startswith("email:") for key in ("chat_id", "thread_id"))):
+            return False
         from hermes_cli import kanban_db_notify as _kbn
         # Inheritance and explicit subscriptions already encode the delivery policy.
         # Auto-subscribe must not turn a passive destination into an agent wake.
