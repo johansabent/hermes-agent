@@ -2530,16 +2530,11 @@ def _hermes_path_argv(path: str) -> list[str]:
 
 
 def _resolve_hermes_argv() -> list[str]:
-    """Resolve the ``hermes`` invocation as argv for ``Popen``: ``$HERMES_BIN``
-    (path-like -> absolute; bare names keep PATH semantics, never a
-    same-directory file), then the running interpreter's ``sys.executable -m
-    hermes_cli.main`` (exactly this install; also covers shim-less cron,
-    systemd ``User=``, launchd), then ``which("hermes")`` (Windows: safe PATH
-    search, batch shims fall back to the module form) only when ``hermes_cli``
-    is not importable. The module argv must win over PATH: a PATH-first lookup
-    lets an attacker-planted ``hermes`` shadow the running install (#111569).
-    Mirrors ``gateway.run._resolve_hermes_bin``; local because ``hermes_cli``
-    sits below ``gateway`` in the dependency order.
+    """Resolve worker argv: explicit ``HERMES_BIN``, install-owned launcher,
+    this interpreter's module form, then PATH only if Hermes is not importable.
+    The owned launcher pins this checkout even from a Hermes worktree cwd;
+    it is not an arbitrary PATH shim, which must never shadow us (#111569).
+    Mirrors ``gateway.run._resolve_hermes_bin`` without importing the gateway.
     """
     import importlib.util
     import shutil
@@ -2552,6 +2547,10 @@ def _resolve_hermes_argv() -> list[str]:
         if resolved_env_bin:
             return _hermes_path_argv(resolved_env_bin)
         return _module_hermes_argv()
+
+    launcher = Path(__file__).resolve().parents[1] / ".hermes" / "bin" / "hermes"
+    if launcher.is_file() and os.access(launcher, os.X_OK):
+        return _hermes_path_argv(str(launcher))
 
     try:
         if importlib.util.find_spec("hermes_cli") is not None:
@@ -2868,6 +2867,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # external worker (#112729): applied to the sanitized env, after every other decision stands.
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
     env = pin_hermes_tree_on_pythonpath(env, Path(__file__).resolve().parent.parent)
+    # Task worktrees must not shadow the running install through implicit cwd.
+    env["PYTHONSAFEPATH"] = "1"
     # A worker spawned by a managed systemd gateway must leave the gateway's
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.

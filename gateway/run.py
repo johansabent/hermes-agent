@@ -2933,10 +2933,12 @@ def _get_channel_override(
 
 
 def _resolve_hermes_bin() -> Optional[list[str]]:
-    """Hermes update/restart argv: the running interpreter's ``python -m hermes_cli.main``
-    (exactly this install), else ``hermes`` on PATH, else None. The module argv must win: a
-    PATH-first lookup lets an attacker-planted ``hermes`` shadow the running install when
-    /update or /restart re-execs it (#111569)."""
+    """Update/restart argv: install-owned launcher, this interpreter's module form,
+    then PATH or None. The owned launcher pins this tree from a worktree cwd;
+    arbitrary PATH shims must never shadow the running install (#111569)."""
+    launcher = Path(__file__).resolve().parents[1] / ".hermes" / "bin" / "hermes"
+    if launcher.is_file() and os.access(launcher, os.X_OK):
+        return [str(launcher)]
     try:
         import importlib.util
         if importlib.util.find_spec("hermes_cli") is not None:

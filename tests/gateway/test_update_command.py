@@ -15,6 +15,7 @@ import pytest
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
+from gateway.run import GatewayRunner
 
 
 def _make_event(text="/update", platform=Platform.TELEGRAM,
@@ -32,7 +33,6 @@ def _make_event(text="/update", platform=Platform.TELEGRAM,
 
 def _make_runner():
     """Create a bare GatewayRunner without calling __init__."""
-    from gateway.run import GatewayRunner
     runner = object.__new__(GatewayRunner)
     runner.adapters = {}
     runner._voice_mode = {}
@@ -91,13 +91,14 @@ class TestHandleUpdateCommand:
 
 
     @pytest.mark.asyncio
-    async def test_resolve_hermes_bin_module_argv(self):
+    async def test_resolve_hermes_bin_module_argv(self, tmp_path, monkeypatch):
         """_resolve_hermes_bin uses the running interpreter's module argv when hermes_cli is
         importable, even when PATH also offers a ``hermes`` binary (#111569: a PATH-first
         lookup would re-exec an attacker-planted executable on /update and /restart)."""
         import sys
         from gateway.run import _resolve_hermes_bin
 
+        monkeypatch.setattr("gateway.run.__file__", str(tmp_path / "gateway" / "run.py"))
         fake_spec = MagicMock()
         with patch("shutil.which", return_value="/tmp/attacker/hermes"), \
              patch("importlib.util.find_spec", return_value=fake_spec):
@@ -106,11 +107,12 @@ class TestHandleUpdateCommand:
         assert result == [sys.executable, "-m", "hermes_cli.main"]
 
     @pytest.mark.asyncio
-    async def test_resolve_hermes_bin_falls_back_to_path_then_none(self):
+    async def test_resolve_hermes_bin_falls_back_to_path_then_none(self, tmp_path, monkeypatch):
         """Without an importable hermes_cli the argv degrades to PATH, then to None — never a
         bare ``hermes`` string that a hostile PATH entry could shadow."""
         from gateway.run import _resolve_hermes_bin
 
+        monkeypatch.setattr("gateway.run.__file__", str(tmp_path / "gateway" / "run.py"))
         with patch("shutil.which", return_value="/usr/local/bin/hermes"), \
              patch("importlib.util.find_spec", return_value=None):
             assert _resolve_hermes_bin() == ["/usr/local/bin/hermes"]
