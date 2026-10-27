@@ -37,6 +37,11 @@ def config(address='recipient@example.invalid', sender='sender@example.invalid')
 
 @pytest.fixture
 def flow(tmp_path, monkeypatch):
+    from hermes_cli.config import atomic_config_write
+    from hermes_constants import get_hermes_home
+    # Legacy transport/receipt contracts explicitly opt into unit-task email.
+    atomic_config_write(get_hermes_home() / 'config.yaml',
+                        {'kanban': {'report_email_parents_only': False}})
     db = tmp_path / 'isolated.db'
     monkeypatch.setenv('HERMES_KANBAN_DB', str(db))
     runner = GatewayRunner.__new__(GatewayRunner)
@@ -282,7 +287,9 @@ def test_missing_secondary_pconfig_never_borrows_launch_config(flow):
 def test_board_opt_out_uses_effective_config_loader(flow):
     from hermes_cli.config import atomic_config_write
     from hermes_constants import get_hermes_home
-    atomic_config_write(get_hermes_home() / 'config.yaml', {'kanban': {'report_board_overrides': {'default': {'report_email': False}}}})
+    atomic_config_write(get_hermes_home() / 'config.yaml', {'kanban': {
+        'report_email_parents_only': False,
+        'report_board_overrides': {'default': {'report_email': False}}}})
     create(flow)
     tick(flow)
     assert not flow.mail and len(flow.chat.sent) == 1
@@ -308,7 +315,7 @@ def test_multiplex_email_uses_owning_pconfig_recipient_and_scope(flow, tmp_path)
     from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
     from agent.secret_scope import get_secret, set_secret_scope, reset_secret_scope
     # Real scope binding with entirely synthetic secrets; never open live .env.
-    import gateway.run as run
+    from gateway import run
     homes = {name: tmp_path / name for name in ('alpha', 'beta')}
     for home in homes.values():
         home.mkdir()
@@ -333,8 +340,41 @@ def test_multiplex_email_uses_owning_pconfig_recipient_and_scope(flow, tmp_path)
         return {'success': True}
     flow.monkeypatch.setattr(preg.platform_registry, 'get', lambda name: SimpleNamespace(standalone_sender_fn=scoped_sender) if name == 'email' else real_get(name))
     for p in homes:
-        tid, _, ev = create(flow, owner=p)
+        tid, _, ev = create(flow, parent=True, owner=p)
         n = notification(flow, ev, tid)
         n.d['email_only'] = True
         asyncio.run(n.deliver())
     assert seen == [(homes[p], f'{p}@example.invalid', f'{p}-sender@example.invalid', p) for p in homes]
+
+
+@pytest.mark.parametrize('parent', [False, True])
+@pytest.mark.parametrize('kind', ['completed', 'blocked', 'gave_up', 'crashed', 'timed_out',
+                                  'review_requested', 'changes_requested'])
+def test_default_email_parent_policy_preserves_chat_and_settles_units(flow, caplog, parent, kind):
+    from hermes_cli.config import atomic_config_replace
+    from hermes_constants import get_hermes_home
+    # Exercise the consuming effective loader with the new key absent.
+    atomic_config_replace(get_hermes_home() / 'config.yaml', {'kanban': {}})
+    tid, _, completed = create(flow, parent=parent)
+    with kbc.connect_closing() as conn:
+        if kind != 'completed':
+            # Start the subscription after completion to isolate the tested event.
+            conn.execute('UPDATE kanban_notify_subs SET last_event_id=? WHERE task_id=?',
+                         (completed.id, tid))
+            kb._append_event(conn, tid, kind, {'reason': 'Synthetic failure'})
+    tick(flow)
+    assert len(flow.chat.sent) == 1
+    assert len(flow.mail) == int(parent)
+    with kbc.connect_closing() as conn:
+        rows = conn.execute('SELECT settled FROM kanban_report_outbox WHERE task_id=?', (tid,)).fetchall()
+        assert rows and all(row['settled'] == 1 for row in rows)
+        receipts = conn.execute("SELECT status,attempts FROM kanban_report_receipts WHERE task_id=? AND channel='email'",
+                                (tid,)).fetchall()
+        if parent:
+            assert len(receipts) == 1 and receipts[0]['status'] == 'sent' and receipts[0]['attempts'] == 1
+        else:
+            assert not receipts
+    assert not state.has_pending(flow.db)
+    assert not [record for record in caplog.records if record.levelno >= 30]
+    tick(flow)
+    assert len(flow.chat.sent) == 1 and len(flow.mail) == int(parent)

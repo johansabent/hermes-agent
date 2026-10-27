@@ -1914,9 +1914,9 @@ DEFAULT_CONFIG = {
         # Explicit opt-in destination per creating profile (also CLI/dashboard).
         "default_telegram_chat_id": "",
         "default_telegram_profile": "",
-        # Report email is independent of chat/wake cursors. The selected platform sends
-        # in email mode; configuration and secrets remain in the subscriber profile.
+        # Email is independent of chat/wake cursors; config/secrets stay in the subscriber profile.
         "report_email": True,
+        "report_email_parents_only": True,
         "report_email_platform": "email",
         # Per-board overrides: {"board-slug": {"report_email": False}} or
         # {"board-slug": {"report_email_platform": "inkbox"}}.

@@ -40,6 +40,7 @@ def report_email_settings(n):
     return (
         overrides.get('report_email', cfg.get('report_email', True)) is not False,
         overrides.get('report_email_platform', cfg.get('report_email_platform', 'email')),
+        overrides.get('report_email_parents_only', cfg.get('report_email_parents_only', True)) is not False,
     )
 
 
@@ -52,7 +53,11 @@ async def email(n, ev):
     recipient, token = f"config:{n.sub_profile or 'launch'}", None
     error = None
     try:
-        enabled, provider = report_email_settings(n)
+        enabled, provider, parents_only = report_email_settings(n)
+        if enabled and parents_only:
+            # Match report lineage, including fan-in roots and worker-created cards.
+            context = await asyncio.to_thread(state_op, n, 'context', n.task, ev)
+            enabled = bool(context['children'])
         if not enabled:
             await asyncio.to_thread(state_op, n, 'settle', n.task_id, ev.id, n.sub_profile)
             return True

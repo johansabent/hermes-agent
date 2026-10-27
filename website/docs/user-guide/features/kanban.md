@@ -838,6 +838,7 @@ Config knobs (all under `kanban:` in `~/.hermes/config.yaml`):
 | `default_telegram_profile` | `""` | Owner of that Telegram destination. Empty means the creating profile, not the multiplexer's launch profile. Configure a served owner authorized for that chat. |
 | `report_email` | `true` | Send full reports to each subscriber owner's email home channel, independently of chat/wake. Missing provider, target or provider config leaves a durable failed delivery, not silent success. Requires an active task subscription. |
 | `report_email_platform` | `email` | Registered platform used for report delivery. The selected platform's standalone sender receives the logical email recipient and report subject/body; there is no fallback. Configure its enablement and credentials in each subscriber owner's profile. |
+| `report_email_parents_only` | `true` | Email only tasks with children (outgoing dependency links, recorded decomposition children, or worker-created cards). Applies to completion, blocked/failure and review reports. Unit tasks settle their email outbox without sending, retrying or warning; Telegram/chat delivery is unchanged. Set to `false` to also email unit tasks. |
 | `report_board_overrides` | `{}` | Per-subscriber-profile overrides by board slug, for example `{"canary-closeout": {"report_email": false}, "new-canary-board": {"report_email_platform": "inkbox"}}`. |
 
 And the two auxiliary LLM slots:
