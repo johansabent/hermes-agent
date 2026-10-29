@@ -691,6 +691,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.run import _approval_send_outcome, _format_exec_approval_fallback, _interim_metadata, _redact_approval_command
         from gateway.run_turn_runner_approval_settle import register_timeout_notice
         ctx = self._ctx
+        source = getattr(ctx, 'source', None)
+        platform = getattr(source, 'platform', None)
+        if getattr(platform, 'value', platform) == 'a2a':
+            from gateway.run_turn_runner_operator_approval import render_operator_approval
+            render_operator_approval(self, approval_data)
+            return
         adapter = ctx._status_adapter
         # Slack's assistant_threads_setStatus disables the compose box, so the user can't type
         # /approve while "is thinking..." shows. Pausing stops _keep_typing re-setting it; resumed
