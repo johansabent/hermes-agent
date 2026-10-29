@@ -321,8 +321,9 @@ _BRIDGE_PASSTHROUGH_ENV = (
 _TEXT_INJECT_EXTS = {".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".log", ".py", ".js", ".ts", ".html", ".css"}
 _MAX_TEXT_INJECT_BYTES = 100 * 1024  # matches Telegram/Discord/Slack
 _NATIVE_MEDIA_TYPES = {"location": MessageType.LOCATION, "live_location": MessageType.LOCATION, "sticker": MessageType.STICKER}
-# Inbound mediaType substring → kind; ptt = WhatsApp voice note, so "ptt" must precede "audio".
-_MEDIA_NEEDLES = (("image", MessageType.PHOTO), ("video", MessageType.VIDEO), ("ptt", MessageType.VOICE), ("audio", MessageType.AUDIO))
+# Forwarded WhatsApp voice can lose the PTT flag. Both forms enter STT;
+# documents (including audio sent as a document) retain file semantics.
+_MEDIA_NEEDLES = (("image", MessageType.PHOTO), ("video", MessageType.VIDEO), ("ptt", MessageType.VOICE), ("audio", MessageType.VOICE))
 # MessageType → (bridge label, default mime); documents take their mime from SUPPORTED_DOCUMENT_TYPES instead.
 _MEDIA_INFO = {
     MessageType.PHOTO: ("image", "image/jpeg"), MessageType.VOICE: ("audio", "audio/ogg"), MessageType.AUDIO: ("audio", "audio/mpeg"),
@@ -1037,7 +1038,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             body = data.get("body", "")
             if data.get("isGroup"):
                 body = self._clean_bot_mention_text(body, data)
-            if msg_type == MessageType.VOICE and cached_urls and str(body).strip().lower() == "[ptt received]":
+            if msg_type == MessageType.VOICE and cached_urls and str(body).strip().lower() in {"[ptt received]", "[audio received]"}:
                 body = ""  # Bridge placeholder for captionless voice notes; the audio is the payload.
             # Quoted message stays in structured fields only — GatewayRunner renders the "[Replying to: ...]" pointer.
             quoted = bool(data.get("hasQuotedMessage"))

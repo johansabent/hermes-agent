@@ -17,7 +17,8 @@ class GatewayInboundTranscriptionMixin:
     """STT enrichment and the once-only echo of pending voice transcripts."""
 
     async def _enrich_message_with_transcription(
-        self, user_text: str, audio_paths: list[str], clip_memo: Optional[dict] = None
+        self, user_text: str, audio_paths: list[str], clip_memo: Optional[dict] = None,
+        *, retry_available: bool = False,
     ) -> tuple[str, list[str]]:
         """Transcribe voice clips with the configured STT provider and prepend the transcripts →
         ``(enriched_text, successful_transcripts)``; the transcripts (input order; empty if every clip
@@ -52,6 +53,7 @@ class GatewayInboundTranscriptionMixin:
                     logger.debug("Transcribing user voice: %s", path)
                     transcript, note = await self._transcribe_one_clip(
                         path, transcribe_audio, transcribe_audio_local_fallback,
+                        retry_available=retry_available,
                     )
                     if clip_memo is not None:
                         clip_memo[path] = (transcript, note)
@@ -92,14 +94,18 @@ class GatewayInboundTranscriptionMixin:
         if clip_memo is None:
             clip_memo = {}
             event._gateway_pending_stt_clips = clip_memo
-        enriched_text, successful_transcripts = await self._enrich_message_with_transcription(text, audio_paths, clip_memo)
+        from gateway.config import Platform
+        retry_available = getattr(getattr(event, "source", None), "platform", None) == Platform.WHATSAPP
+        enriched_text, successful_transcripts = await self._enrich_message_with_transcription(
+            text, audio_paths, clip_memo, retry_available=retry_available,
+        )
         # A voice note merged in during the await dropped a cache that did not exist yet; re-run on
         # the merged media rather than publish a transcript that silently omits the new note.
         while self._pending_event_audio_paths(event) != audio_paths:
             audio_paths = self._pending_event_audio_paths(event)
             text = user_text if user_text is not None else (getattr(event, "text", "") or "")
             enriched_text, successful_transcripts = await self._enrich_message_with_transcription(
-                text, audio_paths, clip_memo,
+                text, audio_paths, clip_memo, retry_available=retry_available,
             )
         event._gateway_pending_stt_text = enriched_text
         event._gateway_pending_stt_transcripts = list(successful_transcripts)
@@ -160,9 +166,14 @@ class GatewayInboundTranscriptionMixin:
         agent_path = to_agent_visible_cache_path(os.path.abspath(path))
         return f"[voice message could not be transcribed automatically; the audio is available at: {agent_path}]"
 
-    async def _transcribe_one_clip(self, path: str, transcribe_audio, transcribe_audio_local_fallback) -> tuple[Optional[str], str]:
+    async def _transcribe_one_clip(self, path: str, transcribe_audio, transcribe_audio_local_fallback, *, retry_available: bool = False) -> tuple[Optional[str], str]:
         """``(transcript_or_None, note)`` for one clip via configured STT with local fallback."""
         result = await asyncio.to_thread(transcribe_audio, path, None, "gateway")
+        if retry_available and not result.get("success") and os.path.isfile(path):
+            # One bounded retry of the SAME configured provider, only for WhatsApp
+            # voice with a cached file. Never rerun successful/silent clips.
+            logger.info("Retrying WhatsApp voice transcription for cached file: %s", os.path.basename(path))
+            result = await asyncio.to_thread(transcribe_audio, path, None, "gateway")
         if not result.get("success"):
             fallback = await asyncio.to_thread(transcribe_audio_local_fallback, path)
             if fallback.get("success"):

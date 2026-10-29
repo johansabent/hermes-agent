@@ -1,0 +1,5 @@
+name: audio-transcription
+version: "0.1.0"
+description: "Retry speech transcription of an audio file in the calling profile's audio cache using its configured STT provider."
+provides_tools:
+  - transcribe_audio
